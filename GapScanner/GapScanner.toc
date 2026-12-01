@@ -19,4 +19,5 @@ CratesData.lua
 Crates.lua
 MarketTrends.lua
 Trends.lua
+Disenchant.lua
 UI.lua

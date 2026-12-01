@@ -5832,6 +5832,40 @@ local function BuildMainUI()
     })
   end
 
+  -- === Страница «Распыл» (живой сканер зелёнки и синьки под распыл) ===
+  local dePanel = CreateFrame("Frame", nil, mainFrame, "BackdropTemplate")
+  refs.dePanel = dePanel
+  dePanel:SetPoint("TOPLEFT", mainFrame, "TOPLEFT", 10, -44)
+  dePanel:SetPoint("BOTTOMRIGHT", mainFrame, "BOTTOMRIGHT", -10, 10)
+  dePanel:SetBackdrop(BACKDROP_MAIN)
+  dePanel:SetBackdropColor(0.04, 0.06, 0.09, 0.96)
+  dePanel:SetBackdropBorderColor(0.38, 0.16, 0.52, 1.0)
+  dePanel:Hide()
+
+  if NS.Disenchant and NS.Disenchant.Build then
+    NS.Disenchant.Build(dePanel, {
+      isAHOpen = function() return state.isAHOpen end,
+      getScannedLevels = function(iid)
+        local sc = state.scannedData[iid] or state.bagScannedData[iid]
+        return sc and sc.levels or nil
+      end,
+      saveScannedLevels = function(iid, name, levels)
+        H.EnsureCatalogMaps()
+        local catItem = (idToItemCache and idToItemCache[iid]) or { id = iid, name = name or ("Item #" .. tostring(iid)), cat = "enchant" }
+        state.scannedData[iid] = { item = catItem, levels = levels }
+        H.RecordPriceHistory(iid, levels)
+      end,
+      hideMainFrame = function()
+        if mainFrame and mainFrame:IsShown() then mainFrame:Hide() end
+      end,
+      restoreBlizzardAH = function()
+        H.RestoreBlizzardAH()
+      end,
+      createFlatButton = H.CreateFlatButton,
+      createInputBox = H.CreateInputBox,
+    })
+  end
+
   -- === Верхняя панель вкладки «Мои лоты» (текущие сделки: на продаже + куплено/ждёт почту) ===
   local activeTopBar = CreateFrame("Frame", nil, mainFrame)
   refs.activeTopBar = activeTopBar
@@ -6065,6 +6099,7 @@ local function BuildMainUI()
     { key = "profs",  label = "Профессии", r = 0.46, g = 0.32, b = 0.10, subtitle = "Профессии" },
     { key = "crates", label = "Ящики",     r = 0.08, g = 0.42, b = 0.36, subtitle = "Справочник ящиков" },
     { key = "trends", label = "Тренды",    r = 0.06, g = 0.34, b = 0.50, subtitle = "Тренды и календарь" },
+    { key = "de",     label = "Распыл",    r = 0.42, g = 0.16, b = 0.56, subtitle = "Распыл зелёнки и синьки" },
   }
 
   local function UpdateSideTabsVisual()
@@ -6130,7 +6165,8 @@ local function BuildMainUI()
     local isProfs = (mode == "profs")
     local isCrates = (mode == "crates")
     local isTrends = (mode == "trends")
-    local isFullPanel = (isProfs or isCrates or isTrends)
+    local isDE = (mode == "de")
+    local isFullPanel = (isProfs or isCrates or isTrends or isDE)
     if refs.profsPanel then
       if isProfs then refs.profsPanel:Show() else refs.profsPanel:Hide() end
     end
@@ -6139,6 +6175,9 @@ local function BuildMainUI()
     end
     if refs.trendsPanel then
       if isTrends then refs.trendsPanel:Show() else refs.trendsPanel:Hide() end
+    end
+    if refs.dePanel then
+      if isDE then refs.dePanel:Show() else refs.dePanel:Hide() end
     end
     if refs.leftPanel then
       if isFullPanel then refs.leftPanel:Hide() else refs.leftPanel:Show() end
@@ -6202,6 +6241,10 @@ local function BuildMainUI()
     elseif mode == "trends" then
       if NS.Trends and NS.Trends.Refresh then
         NS.Trends.Refresh()
+      end
+    elseif mode == "de" then
+      if NS.Disenchant and NS.Disenchant.Refresh then
+        NS.Disenchant.Refresh()
       end
     end
   end
@@ -7155,6 +7198,7 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     if NS.Match3 and NS.Match3.Hide then NS.Match3.Hide() end
     if NS.Professions and NS.Professions.HideModal then NS.Professions.HideModal() end
     if NS.Crates and NS.Crates.CancelPending then NS.Crates.CancelPending() end
+    if NS.Disenchant and NS.Disenchant.OnAHClosed then NS.Disenchant.OnAHClosed() end
     if NS.Sniper and NS.Sniper.HideModals then NS.Sniper.HideModals() end
     if refs.searchDropdown then refs.searchDropdown:Hide() end
     state.pendingPost = false
