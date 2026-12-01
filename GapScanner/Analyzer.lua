@@ -129,39 +129,6 @@ function NS.Analyzer.AnalyzeOrderBook(levels, cfg)
   local maxLevelsScan   = math.min(#levels, 10)
   local firstPrice      = levels[1].price
 
-  -- G1: ЯКОРЬ ВХОДА — отклоняем сделку, если firstPrice > anchor * 1.35
-  -- anchor = min(refPrice, ownSaleStats.p50 за 14д при >= 8 шт)
-  local entryAnchor = (refPrice and refPrice > 0) and refPrice or nil
-  if ownSaleStats and (ownSaleStats.units or 0) >= 8 and (ownSaleStats.p50 or 0) > 0 then
-    if (not entryAnchor) or ownSaleStats.p50 < entryAnchor then
-      entryAnchor = ownSaleStats.p50
-    end
-  end
-  if cfg and cfg.entryAnchor and cfg.entryAnchor > 0 then
-    if (not entryAnchor) or cfg.entryAnchor < entryAnchor then
-      entryAnchor = cfg.entryAnchor
-    end
-  end
-  if (not (cfg and cfg.ignoreEntryAnchor)) and entryAnchor and entryAnchor > 0 then
-    local maxEntry = math.floor(entryAnchor * 1.35 + 0.5)
-    if firstPrice > maxEntry then
-      local overPct = math.floor(((firstPrice - entryAnchor) / entryAnchor) * 100 + 0.5)
-      return nil, {
-        code = "ANCHOR",
-        firstPrice = firstPrice,
-        anchor = entryAnchor,
-        maxEntry = maxEntry,
-        overPct = overPct,
-        reason = string.format(
-          "Якорь входа: %s > +35%% к якорю %s (+%d%% — риск хая!)",
-          NS.FormatMoneyPlain(firstPrice),
-          NS.FormatMoneyPlain(entryAnchor),
-          overPct
-        ),
-      }
-    end
-  end
-
   local safeCap, effectiveMaxQty = maxBuyQty, maxBuyQty
   if autoLimit then
     safeCap, effectiveMaxQty = NS.Analyzer.ComputeSafeQty(itemSpd, itemRate, maxBuyQty, itemInBag)

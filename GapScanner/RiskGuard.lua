@@ -418,180 +418,38 @@ function RG.CheckDailyStop(db, dailyStats)
   local ds = dailyStats or RG.ComputeFIFOState(db).daily
   local limitGold = (db and tonumber(db.dailyStopLossGold)) or 3
   local limitCopper = math.max(1000, math.floor(limitGold * 10000 + 0.5))
-  local triggered = (ds.realPnl <= -limitCopper)
-  local bypassed = (db and db.dailyStopBypassDay == ds.dayKey) and true or false
+  -- Чисто информационная статистика дня без блокировок покупок!
   return {
-    triggered = triggered,
-    bypassed = bypassed,
-    blocked = triggered and (not bypassed),
+    triggered = false,
+    bypassed = true,
+    blocked = false,
     realPnl = ds.realPnl,
     limitCopper = limitCopper,
     dayKey = ds.dayKey,
   }
 end
 
--- ==================== G5: КУЛДАУН / СТОП-ЛИСТ 48ч ====================
-
+-- Стоп-лист отключён (очищаем старые баны, чтобы все кормильцы были доступны в скане!)
 function RG.SyncStopList(db, fifoState, frozenInfo)
   if not db then return end
-  db.stopList = db.stopList or {}
-  db.stopUnbannedAt = db.stopUnbannedAt or {}
-  local now = time()
-
-  -- 1. Чистим истёкшие записи
-  for iid, rec in pairs(db.stopList) do
-    if type(rec) ~= "table" or (tonumber(rec.untilTs) or 0) <= now then
-      db.stopList[iid] = nil
-    end
-  end
-
-  -- 2. 2 минусовых флипа подряд
-  if fifoState and fifoState.recentFlips then
-    for iid, arr in pairs(fifoState.recentFlips) do
-      local n = #arr
-      if n >= 2 then
-        local a, b = arr[n - 1], arr[n]
-        if (a.pnl or 0) < 0 and (b.pnl or 0) < 0 then
-          local untilTs = (b.ts or now) + 48 * 3600
-          local unbanAt = tonumber(db.stopUnbannedAt[iid]) or 0
-          if untilTs > now and unbanAt < (b.ts or now) then
-            db.stopList[iid] = {
-              untilTs = untilTs,
-              reason = "2 минуса подряд",
-              at = b.ts or now,
-            }
-          end
-        end
-      end
-    end
-  end
-
-  -- 3. Сток старше 24ч
-  if frozenInfo and frozenInfo.items then
-    for iid, it in pairs(frozenInfo.items) do
-      if (it.ageHours or 0) > 24.0 then
-        local unbanAt = tonumber(db.stopUnbannedAt[iid]) or 0
-        if (now - unbanAt) > 48 * 3600 then
-          local existing = db.stopList[iid]
-          if not existing then
-            db.stopList[iid] = {
-              untilTs = now + 48 * 3600,
-              reason = string.format("Сток %.0fч (>24ч)", it.ageHours),
-              at = now,
-            }
-          end
-        end
-      end
-    end
-  end
-
-  -- S2: авто-удаление из вотчлиста товаров в стоп-листе + неактивных 7 дней (только авто-записи)
-  if db.watchlist then
-    for iid, wrec in pairs(db.watchlist) do
-      if db.stopList[iid] then
-        db.watchlist[iid] = nil
-      elseif type(wrec) == "table" and wrec.source == "scan" then
-        local addedAt = tonumber(wrec.addedAt) or now
-        local lastBuy = tonumber(wrec.lastBuyAt) or 0
-        local lastSale = (fifoState and fifoState.lastSaleByItem and fifoState.lastSaleByItem[iid] and fifoState.lastSaleByItem[iid].ts) or 0
-        local lastAct = math.max(addedAt, lastBuy, lastSale)
-        if (now - lastAct) > 7 * 86400 then
-          db.watchlist[iid] = nil
-        end
-      end
-    end
+  if db.stopList and next(db.stopList) ~= nil then
+    db.stopList = {}
   end
 end
 
 function RG.IsStopped(db, itemID)
-  if not db or not db.stopList or not itemID then return false, nil, 0 end
-  local rec = db.stopList[itemID]
-  if type(rec) ~= "table" then return false, nil, 0 end
-  local now = time()
-  local rem = (tonumber(rec.untilTs) or 0) - now
-  if rem <= 0 then
-    db.stopList[itemID] = nil
-    return false, nil, 0
-  end
-  return true, rec.reason or "Стоп-лист 48ч", rem / 3600.0
+  return false, nil, 0
 end
 
 function RG.UnbanItem(db, itemID)
-  if not db or not itemID then return end
-  db.stopList = db.stopList or {}
-  db.stopUnbannedAt = db.stopUnbannedAt or {}
-  db.stopList[itemID] = nil
-  db.stopUnbannedAt[itemID] = time()
+  if not db then return end
+  db.stopList = {}
 end
-
--- ==================== ЕДИНАЯ ПРОВЕРКА ПЕРЕД ПОКУПКОЙ (G2 + G3 + G4 + G5) ====================
 
 function RG.CheckBuyAllowed(db, itemID, costCopper, qty, itemMeta, contextMode, host)
   local fs = RG.ComputeFIFOState(db)
   local frozen = RG.ComputeFrozenStock(db, host, fs)
-  RG.SyncStopList(db, fs, frozen)
   local dStop = RG.CheckDailyStop(db, fs.daily)
-
-  -- Мягкий режим (по умолчанию): все цифры и предупреждения видны, но кнопки не блокируются!
-  if db and db.softMode ~= false then
-    return true, nil, nil, fs, frozen, dStop
-  end
-
-  -- G4: Дневной стоп-лосс блокирует покупки ВО ВСЕХ вкладках
-  if dStop.blocked then
-    return false, "DAILY_STOP", string.format(
-      "ДНЕВНОЙ СТОП (%s <= -%s): покупки закрыты до 04:00!",
-      fmtSigned(dStop.realPnl), fmtPlain(dStop.limitCopper)
-    ), fs, frozen, dStop
-  end
-
-  -- G5: Стоп-лист 48ч (для выкупа хвоста в Мои лоты / Продажа не блокируем, только новые закупки!)
-  if contextMode == "gaps" or contextMode == "sniper" then
-    local stopped, sReason, remH = RG.IsStopped(db, itemID)
-    if stopped then
-      return false, "STOPLIST", string.format("Стоп-лист (%s, осталось %.0fч) — открой «Лимиты» для разбана.", sReason, remH), fs, frozen, dStop
-    end
-  end
-
-  -- G3: Режим разгрузки (Заморожено > 30g)
-  if frozen.isUnloadMode then
-    if contextMode == "gaps" then
-      return false, "UNLOAD_GAPS", string.format(
-        "Режим разгрузки: заморожено %s > лимита %s — сначала разморозь сток!",
-        fmtPlain(frozen.totalCopper), fmtPlain(frozen.limitCopper)
-      ), fs, frozen, dStop
-    elseif contextMode == "sniper" then
-      if (costCopper or 0) > 20000 then
-        return false, "UNLOAD_DEAL_CAP", "Режим разгрузки: сделка в «Скальпинге» не должна превышать 2g!", fs, frozen, dStop
-      end
-      if (frozen.unloadSpentToday + (costCopper or 0)) > frozen.unloadLimitToday then
-        return false, "UNLOAD_DAY_CAP", string.format(
-          "Режим разгрузки: дневной лимит 10g исчерпан (потрачено %s, осталось %s до 04:00)!",
-          fmtPlain(frozen.unloadSpentToday), fmtPlain(frozen.unloadRemainToday)
-        ), fs, frozen, dStop
-      end
-      local rate = (itemMeta and tonumber(itemMeta.rate)) or 0
-      if rate > 0 and rate < 60 then
-        return false, "UNLOAD_RATE", string.format("Режим разгрузки: разрешены только товары с выкупом >= 60%% (тут %d%%).", rate), fs, frozen, dStop
-      end
-    end
-  end
-
-  -- G2: Лимит позиции (для новых закупок в Скупке и Скальпинге)
-  if contextMode == "gaps" or contextMode == "sniper" then
-    local cash = (GetMoney and GetMoney()) or 0
-    local caps = RG.ComputePositionCaps(db, cash, frozen)
-    if (qty or 0) > caps.maxQty then
-      return false, "QTY_CAP", string.format("Лимит количества: не более %d шт за сделку!", caps.maxQty), fs, frozen, dStop
-    end
-    if caps.maxCost > 0 and (costCopper or 0) > caps.maxCost then
-      return false, "POS_CAP", string.format(
-        "Лимит позиции: %s > макс. %s (min(25%% налички, 6g))!",
-        fmtPlain(costCopper), fmtPlain(caps.maxCost)
-      ), fs, frozen, dStop
-    end
-  end
-
   return true, nil, nil, fs, frozen, dStop
 end
 

@@ -1251,62 +1251,16 @@ function H.RefreshDisciplineState()
   state.lastFrozenInfo = frozen
   state.lastDailyStop = dStop
 
-  -- G4: Красный баннер в шапке при дневном стопе (-3g)
-  if refs.dailyStopBanner then
-    if dStop.blocked then
-      refs.dailyStopBanner.txt:SetText(string.format(
-        "|cffff4d4dДНЕВНОЙ СТОП (%s <= -%s)|r — покупки закрыты до 04:00!",
-        (dStop.realPnl >= 0 and "+" or "-") .. NS.FormatMoneyPlain(math.abs(dStop.realPnl)),
-        NS.FormatMoneyPlain(dStop.limitCopper)
-      ))
-      refs.dailyStopBanner:Show()
-    else
-      refs.dailyStopBanner:Hide()
-    end
-  end
+  -- Баннеры скрыты: никаких блокировок и лишнего шума (работает честный движок v0.3!)
+  if refs.dailyStopBanner then refs.dailyStopBanner:Hide() end
+  if refs.unloadBanner then refs.unloadBanner:Hide() end
+  if refs.scanBtn then refs.scanBtn:Enable() end
 
-  -- G3: Баннер «Режим разгрузки» во вкладке «Скупка» (если Заморожено > лимита)
-  local softMode = (state.db and state.db.softMode ~= false)
-  if refs.unloadBanner then
-    if frozen.isUnloadMode and state.viewMode == "gaps" then
-      if softMode then
-        refs.unloadBanner:SetBackdropColor(0.24, 0.14, 0.04, 0.95)
-        refs.unloadBanner:SetBackdropBorderColor(0.95, 0.65, 0.20, 1.0)
-        refs.unloadBanner.txt:SetText(string.format(
-          "|cffffb347НАПОМИНАНИЕ:|r Заморожено |cffffffff%s|r > лимита |cffffffff%s|r — лучше сначала разгрузить сток!",
-          NS.FormatMoneyPlain(frozen.totalCopper),
-          NS.FormatMoneyPlain(frozen.limitCopper)
-        ))
-        refs.unloadBanner:Show()
-        if refs.scanBtn then refs.scanBtn:Enable() end
-      else
-        refs.unloadBanner:SetBackdropColor(0.30, 0.06, 0.08, 0.97)
-        refs.unloadBanner:SetBackdropBorderColor(1.0, 0.28, 0.28, 1.0)
-        refs.unloadBanner.txt:SetText(string.format(
-          "|cffff4d4dРЕЖИМ РАЗГРУЗКИ:|r Заморожено |cffffffff%s|r > лимита |cffffffff%s|r — сначала разморозь сток! (В «Скальпе» доступно <= 2g, ост. %s/10g)",
-          NS.FormatMoneyPlain(frozen.totalCopper),
-          NS.FormatMoneyPlain(frozen.limitCopper),
-          NS.FormatMoneyPlain(frozen.unloadRemainToday)
-        ))
-        refs.unloadBanner:Show()
-        if refs.scanBtn then refs.scanBtn:Disable() end
-      end
-    else
-      refs.unloadBanner:Hide()
-      if refs.scanBtn then refs.scanBtn:Enable() end
-    end
-  end
-
-  -- Блок 4: Три карточки Панели дисциплины во вкладке «Итоги»
+  -- Три спокойные информационные карточки во вкладке «Итоги»
   if refs.digestCard1 and refs.digestCard2 and refs.digestCard3 then
-    local frClr = frozen.isUnloadMode and "|cffff4d4d" or "|cff34d399"
-    refs.digestCard1:SetBackdropBorderColor(frozen.isUnloadMode and 0.90 or 0.16, frozen.isUnloadMode and 0.22 or 0.55, frozen.isUnloadMode and 0.22 or 0.36, 0.95)
-    refs.digestCard1.hdr:SetText(frClr .. "ЗАМОРОЖЕНО В СТОКЕ (ЛИМИТ " .. tostring(state.db.freezeLimitGold or 30) .. "g):|r")
-    refs.digestCard1.val:SetText(string.format(
-      "%s%s|r  |cff94a3b8(%s)|r",
-      frClr, NS.FormatMoneyPlain(frozen.totalCopper),
-      frozen.isUnloadMode and "РЕЖИМ РАЗГРУЗКИ!" or "в норме"
-    ))
+    refs.digestCard1:SetBackdropBorderColor(0.18, 0.44, 0.56, 0.95)
+    refs.digestCard1.hdr:SetText("|cff38bdf8В ТОВАРАХ СЕЙЧАС (СУМКА + АУК):|r")
+    refs.digestCard1.val:SetText(string.format("|cffffd100%s|r", NS.FormatMoneyPlain(frozen.totalCopper)))
 
     refs.digestCard2:SetBackdropBorderColor(0.75, 0.48, 0.16, 0.9)
     refs.digestCard2.hdr:SetText("|cfffbbf24СОЖЖЕНО ДЕПОЗИТОВ СЕГОДНЯ (с 04:00):|r")
@@ -1316,13 +1270,12 @@ function H.RefreshDisciplineState()
     ))
 
     local pnl = fs.daily.realPnl or 0
-    local pnlClr = dStop.blocked and "|cffff4d4d" or ((pnl >= 0) and "|cff34d399" or "|cffff7849")
-    refs.digestCard3:SetBackdropBorderColor(dStop.blocked and 0.95 or 0.24, dStop.blocked and 0.20 or 0.52, dStop.blocked and 0.20 or 0.72, 0.95)
-    refs.digestCard3.hdr:SetText(string.format("|cff38bdf8СДЕЛОК СЕГОДНЯ: %d  |  СТОП ПРИ -%dg:|r", fs.daily.flipCount or 0, state.db.dailyStopLossGold or 3))
+    local pnlClr = (pnl >= 0) and "|cff34d399" or "|cffff7849"
+    refs.digestCard3:SetBackdropBorderColor(0.24, 0.52, 0.72, 0.95)
+    refs.digestCard3.hdr:SetText(string.format("|cff38bdf8СДЕЛОК СЕГОДНЯ: %d|r", fs.daily.flipCount or 0))
     refs.digestCard3.val:SetText(string.format(
-      "PnL дня: %s%s%s|r%s",
-      pnlClr, (pnl >= 0 and "+" or "-"), NS.FormatMoneyPlain(math.abs(pnl)),
-      dStop.blocked and "  |cffff4d4d[СТОП!]|r" or ""
+      "Итог дня: %s%s%s|r",
+      pnlClr, (pnl >= 0 and "+" or "-"), NS.FormatMoneyPlain(math.abs(pnl))
     ))
   end
 
@@ -1337,17 +1290,9 @@ function H.BuildItemAnalyzeConfig(item, baseCfg, forceNoAutoLimit)
   local ownStats = (itemID > 0 and NS.Stats and NS.Stats.OwnSaleStats and state.db and state.db.ledger)
     and NS.Stats.OwnSaleStats(state.db.ledger, itemID, 14)
     or nil
-  -- G2 + G3: жёсткий потолок позиции <= min(25% налички, 6g) и <= 2g в Режиме разгрузки!
-  local effBudget = base.maxBudgetCopper
-  if (not forceNoAutoLimit) and NS.RiskGuard and NS.RiskGuard.ComputePositionCaps and state.db then
-    local caps = NS.RiskGuard.ComputePositionCaps(state.db, GetMoney and GetMoney() or 0, state.lastFrozenInfo)
-    if caps and caps.maxCost then
-      effBudget = (effBudget > 0) and math.min(effBudget, caps.maxCost) or caps.maxCost
-    end
-  end
   return {
     minProfitCopper = base.minProfitCopper,
-    maxBudgetCopper = effBudget,
+    maxBudgetCopper = base.maxBudgetCopper,
     maxBuyQty = base.maxBuyQty,
     autoLimit = (not forceNoAutoLimit) and base.autoLimit or false,
     minWallQty = base.minWallQty,
@@ -1357,7 +1302,7 @@ function H.BuildItemAnalyzeConfig(item, baseCfg, forceNoAutoLimit)
     rate = (item and item.rate) or 0,
     inBag = inBag,
     ownSaleStats = ownStats,
-    ignoreEntryAnchor = forceNoAutoLimit and true or false,
+    ignoreEntryAnchor = true,
     calcDepositFn = function(q) return H.CalcDepositSafe(itemID, dur, q) end,
   }
 end
@@ -5089,33 +5034,9 @@ local function BuildMainUI()
   refs.moneyText = mainFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   refs.moneyText:SetPoint("RIGHT", scaleMinusBtn, "LEFT", -14, 0)
 
-  -- В шапке только самое нужное: «Лимиты» + «WoW AH» (убраны Ещё v, Калькулятор, 3 в ряд, Распыл, Спрос)
-  refs.limitsBtn = H.CreateFlatButton(mainFrame, 68, 22, "Лимиты", 0.34, 0.18, 0.22)
-  refs.limitsBtn:SetPoint("RIGHT", refs.moneyText, "LEFT", -12, 0)
-  refs.limitsBtn:SetScript("OnClick", function()
-    if NS.RiskGuard and NS.RiskGuard.OpenSettingsModal then
-      NS.RiskGuard.OpenSettingsModal(state.db, H.GetRiskHost(), function()
-        if refs.sniperSecInput then refs.sniperSecInput:SetText(tostring(state.db.scalpIntervalSec or 15)) end
-        H.RefreshDisciplineState()
-        H.RebuildDealsAndRefresh()
-      end)
-    end
-  end)
-  refs.limitsBtn:SetScript("OnEnter", function(self)
-    self:SetBackdropBorderColor(1.0, 0.55, 0.35, 1.0)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:AddLine("Настройки лимитов, Мягкий режим и Стоп-лист", 1.0, 0.72, 0.35)
-    GameTooltip:AddLine("Лимит заморозки (30g), дневной стоп (-3g), потолок Скальпа и разбан товаров.", 0.9, 0.9, 0.9)
-    GameTooltip:Show()
-  end)
-  refs.limitsBtn:SetScript("OnLeave", function(self)
-    self:SetBackdropBorderColor(0.28, 0.35, 0.44, 1.0)
-    GameTooltip:Hide()
-  end)
-
-  -- Кнопка быстрого отката на стандартный аукцион WoW (как «WoW UI» в TSM)
+  -- Кнопка быстрого отката на стандартный аукцион WoW (чистая шапка без «Лимитов» и лишних меню!)
   refs.wowUiBtn = H.CreateFlatButton(mainFrame, 66, 22, "WoW AH", 0.34, 0.24, 0.10)
-  refs.wowUiBtn:SetPoint("RIGHT", refs.limitsBtn, "LEFT", -6, 0)
+  refs.wowUiBtn:SetPoint("RIGHT", refs.moneyText, "LEFT", -12, 0)
   refs.wowUiBtn:SetScript("OnClick", function()
     mainFrame:Hide()
     H.RestoreBlizzardAH()
