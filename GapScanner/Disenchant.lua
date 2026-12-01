@@ -641,34 +641,34 @@ function H.RefreshTable()
 
       row.nameText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
       row.nameText:SetPoint("LEFT", 28, 0)
-      row.nameText:SetWidth(238)
+      row.nameText:SetWidth(194)
       row.nameText:SetJustifyH("LEFT")
       row.nameText:SetWordWrap(false)
       if row.nameText.SetMaxLines then row.nameText:SetMaxLines(1) end
 
       row.typeText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-      row.typeText:SetPoint("LEFT", 270, 0)
-      row.typeText:SetWidth(78)
+      row.typeText:SetPoint("LEFT", 226, 0)
+      row.typeText:SetWidth(74)
       row.typeText:SetJustifyH("RIGHT")
 
       row.qtyText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-      row.qtyText:SetPoint("LEFT", 352, 0)
-      row.qtyText:SetWidth(34)
+      row.qtyText:SetPoint("LEFT", 304, 0)
+      row.qtyText:SetWidth(30)
       row.qtyText:SetJustifyH("RIGHT")
 
       row.priceText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-      row.priceText:SetPoint("LEFT", 390, 0)
-      row.priceText:SetWidth(76)
+      row.priceText:SetPoint("LEFT", 338, 0)
+      row.priceText:SetWidth(72)
       row.priceText:SetJustifyH("RIGHT")
 
       row.evText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-      row.evText:SetPoint("LEFT", 470, 0)
-      row.evText:SetWidth(76)
+      row.evText:SetPoint("LEFT", 414, 0)
+      row.evText:SetWidth(72)
       row.evText:SetJustifyH("RIGHT")
 
       row.profText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-      row.profText:SetPoint("LEFT", 550, 0)
-      row.profText:SetWidth(86)
+      row.profText:SetPoint("LEFT", 490, 0)
+      row.profText:SetWidth(78)
       row.profText:SetJustifyH("RIGHT")
 
       row:SetScript("OnClick", function(self)
@@ -1490,7 +1490,7 @@ function DE.Build(panel, host)
   local leftBox = CreateFrame("Frame", nil, panel, "BackdropTemplate")
   leftBox:SetPoint("TOPLEFT", panel, "TOPLEFT", 8, -68)
   leftBox:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 8, 28)
-  leftBox:SetWidth(668)
+  leftBox:SetWidth(600)
   leftBox:SetBackdrop(BACKDROP_MAIN)
   leftBox:SetBackdropColor(0.05, 0.07, 0.11, 0.94)
   leftBox:SetBackdropBorderColor(0.16, 0.24, 0.34, 1.0)
@@ -1502,15 +1502,15 @@ function DE.Build(panel, host)
 
   -- Заголовки колонок
   local colDefs = {
-    { key = "name",   title = "Предмет",    x = 28,  w = 238, align = "LEFT" },
-    { key = "ilvl",   title = "Тип / iLvl", x = 270, w = 78,  align = "RIGHT" },
-    { key = "price",  title = "Цена",       x = 390, w = 76,  align = "RIGHT" },
-    { key = "ev",     title = "Распыл EV",  x = 470, w = 76,  align = "RIGHT" },
-    { key = "profit", title = "Выгода",     x = 550, w = 86,  align = "RIGHT" },
+    { key = "name",   title = "Предмет",    x = 28,  w = 194, align = "LEFT" },
+    { key = "ilvl",   title = "Тип / iLvl", x = 226, w = 74,  align = "RIGHT" },
+    { key = "price",  title = "Цена",       x = 338, w = 72,  align = "RIGHT" },
+    { key = "ev",     title = "Распыл EV",  x = 414, w = 72,  align = "RIGHT" },
+    { key = "profit", title = "Выгода",     x = 490, w = 78,  align = "RIGHT" },
   }
   local qtyHdr = leftBox:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-  qtyHdr:SetPoint("TOPLEFT", leftBox, "TOPLEFT", 352, -26)
-  qtyHdr:SetWidth(34)
+  qtyHdr:SetPoint("TOPLEFT", leftBox, "TOPLEFT", 304, -26)
+  qtyHdr:SetWidth(30)
   qtyHdr:SetJustifyH("RIGHT")
   qtyHdr:SetText("Шт")
 
@@ -1539,7 +1539,7 @@ function DE.Build(panel, host)
   scrollFrame:SetPoint("BOTTOMRIGHT", leftBox, "BOTTOMRIGHT", -24, 4)
 
   local scrollChild = CreateFrame("Frame", nil, scrollFrame)
-  scrollChild:SetWidth(638)
+  scrollChild:SetWidth(570)
   scrollChild:SetHeight(1)
   scrollFrame:SetScrollChild(scrollChild)
   deRefs.scrollChild = scrollChild
@@ -1622,8 +1622,22 @@ function DE.Build(panel, host)
   deRefs.actionMsg:SetPoint("BOTTOMRIGHT", rightBox, "BOTTOMRIGHT", -10, 44)
   deRefs.actionMsg:SetJustifyH("LEFT")
 
-  deRefs.buyBtn = mkBtn(rightBox, 210, 30, "Выбери шмотку слева", 0.18, 0.22, 0.28)
+  deRefs.openAhBtn = mkBtn(rightBox, 96, 30, "Открыть в AH", 0.14, 0.18, 0.24)
+  deRefs.openAhBtn:SetPoint("BOTTOMRIGHT", rightBox, "BOTTOMRIGHT", -10, 8)
+  deRefs.openAhBtn:Disable()
+  deRefs.openAhBtn:SetScript("OnClick", function()
+    local rec = deState.selectedRow
+    if not rec or not rec.itemKey or not AuctionHouseFrame then return end
+    if AuctionHouseFrame.SelectBrowseResult then
+      if deState.host and deState.host.hideMainFrame then deState.host.hideMainFrame() end
+      if deState.host and deState.host.restoreBlizzardAH then deState.host.restoreBlizzardAH() end
+      pcall(AuctionHouseFrame.SelectBrowseResult, AuctionHouseFrame, { itemKey = rec.itemKey })
+    end
+  end)
+
+  deRefs.buyBtn = mkBtn(rightBox, 180, 30, "Выбери шмотку слева", 0.18, 0.22, 0.28)
   deRefs.buyBtn:SetPoint("BOTTOMLEFT", rightBox, "BOTTOMLEFT", 10, 8)
+  deRefs.buyBtn:SetPoint("BOTTOMRIGHT", deRefs.openAhBtn, "BOTTOMLEFT", -6, 0)
   deRefs.buyBtn:Disable()
   deRefs.buyBtn:SetScript("OnClick", function()
     local lot = deState.liveAuctions[deState.selectedAuctionIdx]
@@ -1659,19 +1673,6 @@ function DE.Build(panel, host)
       deState.buyingAuctionID = nil
       H.SetActionMsg("Не удалось купить: " .. tostring(err), 1.0, 0.45, 0.45)
       H.RefreshRightPanel()
-    end
-  end)
-
-  deRefs.openAhBtn = mkBtn(rightBox, 100, 30, "Открыть в AH", 0.14, 0.18, 0.24)
-  deRefs.openAhBtn:SetPoint("BOTTOMRIGHT", rightBox, "BOTTOMRIGHT", -10, 8)
-  deRefs.openAhBtn:Disable()
-  deRefs.openAhBtn:SetScript("OnClick", function()
-    local rec = deState.selectedRow
-    if not rec or not rec.itemKey or not AuctionHouseFrame then return end
-    if AuctionHouseFrame.SelectBrowseResult then
-      if deState.host and deState.host.hideMainFrame then deState.host.hideMainFrame() end
-      if deState.host and deState.host.restoreBlizzardAH then deState.host.restoreBlizzardAH() end
-      pcall(AuctionHouseFrame.SelectBrowseResult, AuctionHouseFrame, { itemKey = rec.itemKey })
     end
   end)
 
