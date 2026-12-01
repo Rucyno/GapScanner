@@ -30,7 +30,7 @@ local DEFAULT_DB = {
   autoLimit = true,   -- Сбалансированный авто-лимит под спрос (~11% от 8ч оборота + анти-перезакуп)
   skipCheap = true,   -- Пропускать нежизнеспособную мелочь для ускорения скана
   onlyHot = false,    -- Фильтр «Только ходовые» (spd >= 250 и выкуп >= 40%)
-  noHighs = true,     -- Защита «Без хаёв»: не показывать дырки, где закуп > +15% выше средней цены рынка!
+  noHighs = true,     -- Защита «Без хаёв»: умный порог (>+30% по базе 3+ дней/TSM, >+65% если данных мало)
   autoOpen = true,    -- Автоматически открывать окно GapScanner при открытии аукциона
   uiScale = 1.15,     -- Масштаб всего окна (иконок, шрифтов, кнопок): 0.80 .. 1.50
   winWidth = 1040,    -- Ширина рабочей области окна (тянется правым нижним уголком)
@@ -912,44 +912,59 @@ if hooksecurefunc then
 end
 
 -- Получение цены покупки товара: сначала своя свежая история GapScanner, затем TSM avgBuy
--- Справедливая рыночная цена товара (защита «Без хаёв»: база 24/7 -> TSM DBMarket -> история 30д -> каталог)
+-- Справедливая рыночная цена товара: возвращает (fair, src, isReliable)
+-- isReliable = true только если есть многодневная база 24/7 (3+ дней и 6+ снимков), TSM DBMarket или 5+ записей истории.
+-- При малом числе данных (например, 1-2 ночных снимка или разовая цена каталога) isReliable = false,
+-- чтобы фильтр «Без хаёв» не вырезал нормальные дневные сделки из-за ночного минимума.
 function H.GetFairMarketPrice(itemID, itemMeta)
-  if not itemID or itemID <= 0 then return nil, nil end
+  if not itemID or itemID <= 0 then return nil, nil, false end
   local mt = NS.MarketTrends and NS.MarketTrends.items and NS.MarketTrends.items[itemID]
-  if mt and (mt.s or 0) >= 4 and (mt.ap or 0) > 0 then
-    return mt.ap, "база 24/7"
+  if mt and (mt.dc or 0) >= 3 and (mt.s or 0) >= 6 and (mt.ap or 0) > 0 then
+    return mt.ap, "база 24/7", true
   end
   if TSM_API and TSM_API.GetCustomPriceValue then
     local ok, val = pcall(TSM_API.GetCustomPriceValue, "DBMarket", "i:" .. tostring(itemID))
     if ok and type(val) == "number" and val > 0 then
-      return math.floor(val + 0.5), "TSM"
+      return math.floor(val + 0.5), "TSM", true
     end
   end
   if H.GetPriceHistoryMedian then
     local med, cnt = H.GetPriceHistoryMedian(itemID)
-    if med and med > 0 and (cnt or 0) >= 3 then
-      return med, "история"
+    if med and med > 0 and (cnt or 0) >= 5 then
+      return med, "история", true
     end
   end
   if mt and (mt.ap or 0) > 0 then
-    return mt.ap, "база 24/7"
+    return mt.ap, "база 24/7 (мало дней)", false
+  end
+  if H.GetPriceHistoryMedian then
+    local med, cnt = H.GetPriceHistoryMedian(itemID)
+    if med and med > 0 and (cnt or 0) >= 2 then
+      return med, "история (мало)", false
+    end
   end
   local ref = itemMeta and itemMeta.ref or 0
   if ref > 0 then
-    return ref, "каталог"
+    return ref, "каталог", false
   end
-  return nil, nil
+  return nil, nil, false
 end
 
--- Оценка риска «покупки на хаях» (overPct > +15% = опасный пик; <= -10% = отличный заход на дне!)
+-- Оценка риска «покупки на хаях»: возвращает (fair, src, overPct, isHigh, isLow, isWarm, isReliable)
+-- Надёжная база (3+ дня / TSM / 5+ сканов): скрываем только пики > +30%, а +15%..+30% помечаем жёлтым [+X%].
+-- Мало данных (1-2 ночных снимка / каталог): скрываем только явные аномалии > +65%, а +30%..+65% помечаем жёлтым.
 function H.EvalHighsRisk(itemID, itemMeta, avgBuyUnit)
-  if not avgBuyUnit or avgBuyUnit <= 0 then return nil, nil, 0, false, false end
-  local fair, src = H.GetFairMarketPrice(itemID, itemMeta)
-  if not fair or fair <= 0 then return nil, nil, 0, false, false end
+  if not avgBuyUnit or avgBuyUnit <= 0 then return nil, nil, 0, false, false, false, false end
+  local fair, src, isReliable = H.GetFairMarketPrice(itemID, itemMeta)
+  if not fair or fair <= 0 then return nil, nil, 0, false, false, false, false end
   local overPct = ((avgBuyUnit - fair) / fair) * 100.0
-  local isHigh = (overPct > 15.0)
-  local isLow = (overPct <= -10.0)
-  return fair, src, overPct, isHigh, isLow
+  local hideThresh = isReliable and 30.0 or 65.0
+  local warmThresh = isReliable and 15.0 or 30.0
+  local lowThresh = isReliable and -10.0 or -15.0
+  local isHigh = (overPct > hideThresh)
+  local isWarm = (not isHigh) and (overPct > warmThresh)
+  local isLow = (overPct <= lowThresh)
+  return fair, src, overPct, isHigh, isLow, isWarm, isReliable
 end
 
 function H.GetKnownBuyPrice(itemID)
@@ -1858,12 +1873,14 @@ function H.RebuildDealsAndRefresh()
         local deal = NS.Analyzer.AnalyzeOrderBook(entry.levels, H.BuildItemAnalyzeConfig(entry.item, cfg, false))
         if deal then
           local avgBuy = (deal.buyQty and deal.buyQty > 0) and math.floor((deal.totalCost or 0) / deal.buyQty + 0.5) or (deal.firstPrice or 0)
-          local fair, fSrc, overPct, isHigh, isLow = H.EvalHighsRisk(itemID, entry.item, avgBuy)
+          local fair, fSrc, overPct, isHigh, isLow, isWarm, isRel = H.EvalHighsRisk(itemID, entry.item, avgBuy)
           deal.fairPrice = fair
           deal.fairSrc = fSrc
           deal.overPct = overPct
           deal.isHigh = isHigh
           deal.isLow = isLow
+          deal.isWarm = isWarm
+          deal.fairReliable = isRel
           if noHighs and isHigh then
             skippedHighs = skippedHighs + 1
           else
@@ -1874,6 +1891,15 @@ function H.RebuildDealsAndRefresh()
       end
     end
     state.lastSkippedHighs = skippedHighs
+    if refs.noHighsLbl then
+      if noHighs and skippedHighs > 0 then
+        refs.noHighsLbl:SetText(string.format("|cff34d399Без хаёв|r |cff94a3b8(-%d)|r", skippedHighs))
+      elseif noHighs then
+        refs.noHighsLbl:SetText("|cff34d399Без хаёв|r")
+      else
+        refs.noHighsLbl:SetText("|cff94a3b8Без хаёв|r")
+      end
+    end
   end
 
   H.SortDealsTable()
@@ -2631,6 +2657,8 @@ function UI.RefreshDealList()
             priceBadge = "|cff34d399[НИЗ]|r "
           elseif deal.isHigh then
             priceBadge = "|cffff7849[ПИК!]|r "
+          elseif deal.isWarm then
+            priceBadge = string.format("|cfffbbf24[+%.0f%%]|r ", deal.overPct or 0)
           end
           row.nameText:SetText(priceBadge .. (isWatch and "|cffffd100[*]|r " or "") .. (deal.item.name or ""))
         end
@@ -3684,16 +3712,19 @@ function UI.RefreshRightPanel()
       limitNote = string.format(" |cff94a3b8(лимит %d, сумка %d)|r", deal.safeCap, bagCount)
     end
     local avgBuyU = (deal.buyQty and deal.buyQty > 0) and math.floor((deal.totalCost or 0) / deal.buyQty + 0.5) or (deal.firstPrice or 0)
-    local fairP, _, overP, isHighP, isLowP = H.EvalHighsRisk(itemID, entry.item, avgBuyU)
+    local fairP, fairSrc, overP, isHighP, isLowP, isWarmP = H.EvalHighsRisk(itemID, entry.item, avgBuyU)
     local fairNote = ""
     if fairP and fairP > 0 then
       local sgn = (overP >= 0) and "+" or ""
+      local srcTag = fairSrc and (" • " .. fairSrc) or ""
       if isHighP then
-        fairNote = string.format("\n|cffff7849ПИК (+%.0f%% к ср. %s)! Опасно — легко задавят вниз!|r", overP, NS.FormatMoneyPlain(fairP))
+        fairNote = string.format("\n|cffff7849ПИК (+%.0f%% к ср. %s%s)! Опасно — легко задавят вниз!|r", overP, NS.FormatMoneyPlain(fairP), srcTag)
+      elseif isWarmP then
+        fairNote = string.format("\n|cfffbbf24Выше средней (+%.0f%% к %s%s) — бери аккуратным объёмом|r", overP, NS.FormatMoneyPlain(fairP), srcTag)
       elseif isLowP then
-        fairNote = string.format("\n|cff34d399ОТЛИЧНЫЙ ЗАХОД (%.0f%% к ср. %s) — ниже рынка!|r", overP, NS.FormatMoneyPlain(fairP))
+        fairNote = string.format("\n|cff34d399ОТЛИЧНЫЙ ЗАХОД (%.0f%% к ср. %s%s) — ниже рынка!|r", overP, NS.FormatMoneyPlain(fairP), srcTag)
       else
-        fairNote = string.format("\n|cff94a3b8Средняя рынка: %s (%s%.0f%% — норма)%s|r", NS.FormatMoneyPlain(fairP), sgn, overP, limitNote)
+        fairNote = string.format("\n|cff94a3b8Средняя рынка: %s (%s%.0f%% — норма%s)%s|r", NS.FormatMoneyPlain(fairP), sgn, overP, srcTag, limitNote)
       end
     elseif limitNote ~= "" then
       fairNote = "\n" .. limitNote
@@ -5110,30 +5141,34 @@ local function BuildMainUI()
   end)
   autoLimitCb:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
-  -- Защита «Без хаёв» (отсекает опасные дырки, где цена закупки > +15% выше средней цены рынка!)
+  -- Защита «Без хаёв» (мягкий умный порог: не обрубает обычные дневные сделки, но блокирует реальные перегретые пики!)
   local noHighsCb = CreateFrame("CheckButton", nil, buyFilterBar, "UICheckButtonTemplate")
   refs.noHighsCb = noHighsCb
   noHighsCb:SetSize(22, 22)
   noHighsCb:SetPoint("LEFT", autoLimitLbl, "RIGHT", 10, 0)
   noHighsCb:SetChecked(state.db.noHighs ~= false)
   local noHighsLbl = noHighsCb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  refs.noHighsLbl = noHighsLbl
   noHighsLbl:SetPoint("LEFT", noHighsCb, "RIGHT", 2, 0)
-  noHighsLbl:SetText("|cff34d399Без хаёв|r")
+  noHighsLbl:SetText(state.db.noHighs ~= false and "|cff34d399Без хаёв|r" or "|cff94a3b8Без хаёв|r")
   noHighsCb:SetScript("OnClick", function(self)
     state.db.noHighs = self:GetChecked() and true or false
     H.RebuildDealsAndRefresh()
     if state.db.noHighs and (state.lastSkippedHighs or 0) > 0 then
-      H.SetStatus(string.format("Защита «Без хаёв» ВКЛ: скрыто %d перегретых лотов (>+15%% к средней)!", state.lastSkippedHighs), 0.25, 0.95, 0.55)
+      H.SetStatus(string.format("Защита «Без хаёв» ВКЛ: скрыто %d явных пиков (остальные лоты оставлены в списке)!", state.lastSkippedHighs), 0.25, 0.95, 0.55)
+    elseif state.db.noHighs then
+      H.SetStatus("Защита «Без хаёв» ВКЛ: явных перегретых пиков среди найденных дырок нет.", 0.25, 0.95, 0.55)
     end
   end)
   noHighsCb:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:AddLine("Защита «Без хаёв» (не покупать на пике!)", 0.2, 0.95, 0.55)
+    GameTooltip:AddLine("Умная защита «Без хаёв» (не покупать на пике!)", 0.2, 0.95, 0.55)
     GameTooltip:AddLine("Сравнивает цену закупки со средней ценой рынка (база 24/7 / TSM / история).", 0.9, 0.9, 0.9)
-    GameTooltip:AddLine("• Скрывает лоты, где закуп дороже средней > +15% (главная причина просадок!).", 1.0, 0.72, 0.35)
-    GameTooltip:AddLine("• Безопасные заходы ниже средней (<= -10%) помечаются зелёным [НИЗ]!", 0.3, 0.95, 0.65)
+    GameTooltip:AddLine("• По надёжной базе (3+ дней / TSM): скрывает пики > +30%, а +15%..+30% просто помечает жёлтым [+20%].", 1.0, 0.82, 0.35)
+    GameTooltip:AddLine("• Если данных пока мало (1–2 ночных снимка): не режет дневные сделки — скрывает только аномалии > +65%.", 0.75, 0.85, 0.95)
+    GameTooltip:AddLine("• Выгодные заходы ниже средней (<= -10%) помечаются зелёным [НИЗ]!", 0.3, 0.95, 0.65)
     if (state.lastSkippedHighs or 0) > 0 then
-      GameTooltip:AddLine(string.format("Сейчас скрыто перегретых лотов: %d", state.lastSkippedHighs), 1.0, 0.85, 0.25)
+      GameTooltip:AddLine(string.format("Сейчас скрыто перегретых лотов: %d", state.lastSkippedHighs), 1.0, 0.72, 0.35)
     end
     GameTooltip:Show()
   end)
