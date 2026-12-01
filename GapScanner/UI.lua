@@ -1725,6 +1725,7 @@ function H.RebuildDealsAndRefresh()
     end
 
     H.UpdateHeaderSortVisuals()
+    if H.UpdateActiveBatchCancelButtons then H.UpdateActiveBatchCancelButtons() end
     UI.RefreshDealList()
     UI.RefreshRightPanel()
     return
@@ -1913,6 +1914,7 @@ function H.RebuildDealsAndRefresh()
     end
 
     H.UpdateHeaderSortVisuals()
+    if H.UpdateActiveBatchCancelButtons then H.UpdateActiveBatchCancelButtons() end
     UI.RefreshDealList()
     UI.RefreshRightPanel()
     return
@@ -1987,6 +1989,7 @@ function H.RebuildDealsAndRefresh()
       ))
     end
     H.UpdateHeaderSortVisuals()
+    if H.UpdateActiveBatchCancelButtons then H.UpdateActiveBatchCancelButtons() end
     UI.RefreshDealList()
     UI.RefreshRightPanel()
     return
@@ -2188,6 +2191,98 @@ function H.RecommendDuration2or8(itemID, qty, expectedProfit, itemMeta)
   if burnedCnt >= 1 then return 1, dep2, "частые перебития" end
   if isFastHit then return 1, dep2, "быстрый товар" end
   return 2, dep8, "спокойный"
+end
+
+-- Пакетная отмена лотов в «Моих лотах» (1 клик = 1 следующий лот, 100% легально для WoW API!)
+-- kind == "undercut" -> все перебитые (levelsAhead > 0: ПЕРЕСТАВИТЬ / КУПИ ХВОСТ / ЖДИ в минус)
+-- kind == "wait"     -> все неперебитые «Жди продажу» (code == "FIRST", в таблице «Жди ...»)
+function H.BuildActiveCancelQueues()
+  local undercutQ = {}
+  local waitQ = {}
+  local nowT = time()
+  state.batchCancelledIds = state.batchCancelledIds or {}
+  for aid, ts in pairs(state.batchCancelledIds) do
+    if (nowT - (ts or 0)) > 6 then
+      state.batchCancelledIds[aid] = nil
+    end
+  end
+  if state.viewMode ~= "active" then
+    return undercutQ, waitQ
+  end
+  for _, row in ipairs(state.deals or {}) do
+    if row and row.isOwnedRow and row.lot and row.lot.status == 0 and row.analysis then
+      local an = row.analysis
+      local target = nil
+      if (an.levelsAhead or 0) > 0 then
+        target = undercutQ
+      elseif an.code == "FIRST" then
+        target = waitQ
+      end
+      if target then
+        local ids = row.lot.auctionIDs
+        if ids and #ids > 0 then
+          for _, aid in ipairs(ids) do
+            if aid and not state.batchCancelledIds[aid] then
+              table.insert(target, { auctionID = aid, name = row.lot.name or "?", price = row.lot.price or 0 })
+            end
+          end
+        elseif row.lot.auctionID and not state.batchCancelledIds[row.lot.auctionID] then
+          table.insert(target, { auctionID = row.lot.auctionID, name = row.lot.name or "?", price = row.lot.price or 0 })
+        end
+      end
+    end
+  end
+  return undercutQ, waitQ
+end
+
+function H.UpdateActiveBatchCancelButtons()
+  if not (refs.cancelUndercutBtn and refs.cancelWaitBtn) then return end
+  local uQ, wQ = H.BuildActiveCancelQueues()
+  local canAct = state.isAHOpen and true or false
+
+  refs.cancelUndercutBtn:SetText(string.format("Снять «Перебили» (%d)", #uQ))
+  refs.cancelUndercutBtn:SetEnabled(canAct and #uQ > 0)
+  refs.cancelUndercutBtn:SetBackdropColor((#uQ > 0) and 0.56 or 0.16, (#uQ > 0) and 0.14 or 0.18, (#uQ > 0) and 0.14 or 0.22, 1.0)
+
+  refs.cancelWaitBtn:SetText(string.format("Снять «Жди ...» (%d)", #wQ))
+  refs.cancelWaitBtn:SetEnabled(canAct and #wQ > 0)
+  refs.cancelWaitBtn:SetBackdropColor((#wQ > 0) and 0.44 or 0.16, (#wQ > 0) and 0.28 or 0.18, (#wQ > 0) and 0.10 or 0.22, 1.0)
+end
+
+function H.CancelNextInActiveQueue(kind)
+  if not state.isAHOpen then
+    H.SetStatus("Открой аукцион у аукциониста!", 1.0, 0.45, 0.45)
+    return
+  end
+  local uQ, wQ = H.BuildActiveCancelQueues()
+  local q = (kind == "wait") and wQ or uQ
+  local tag = (kind == "wait") and "«Жди ...»" or "«Перебили»"
+  if #q == 0 then
+    H.SetStatus("Больше нет лотов в группе " .. tag .. " (нажми «Проверить перебития», если ещё не проверял).", 0.9, 0.78, 0.35)
+    H.UpdateActiveBatchCancelButtons()
+    return
+  end
+  local item = q[1]
+  local ok, err = pcall(C_AuctionHouse.CancelAuction, item.auctionID)
+  if ok then
+    state.batchCancelledIds = state.batchCancelledIds or {}
+    state.batchCancelledIds[item.auctionID] = time()
+    local left = #q - 1
+    H.SetStatus(string.format("Снято (%s): %s • осталось: %d (просто кликай дальше!)", tag, item.name, left), 1.0, 0.78, 0.30)
+    H.UpdateActiveBatchCancelButtons()
+    -- Дебаунс обновления списка с сервера, чтобы при быстрых кликах не спамить запросы
+    state.batchCancelSeq = (state.batchCancelSeq or 0) + 1
+    local mySeq = state.batchCancelSeq
+    if C_Timer and C_Timer.After then
+      C_Timer.After(0.65, function()
+        if state.batchCancelSeq == mySeq and state.isAHOpen then
+          H.SafeQueryOwnedAuctions(0)
+        end
+      end)
+    end
+  else
+    H.SetStatus("Не удалось снять лот: " .. tostring(err), 1.0, 0.4, 0.4)
+  end
 end
 
 -- Умный подбор лучшего срока выставления (строго 2ч / 8ч) под условия прибыльности и риска депозита.
@@ -6280,7 +6375,7 @@ local function BuildMainUI()
   refs.activeSummaryBar:SetPoint("TOPLEFT", activeTopBar, "TOPLEFT", 14, -30)
   refs.activeSummaryBar:SetText("|cff94a3b8Нажми «Обновить список», затем «Проверить перебития» — покажу хвосты и советы!|r")
 
-  local btnQueryOwned = H.CreateFlatButton(activeTopBar, 144, 26, "Обновить список", 0.14, 0.22, 0.30)
+  local btnQueryOwned = H.CreateFlatButton(activeTopBar, 134, 26, "Обновить список", 0.14, 0.22, 0.30)
   btnQueryOwned:SetPoint("TOPLEFT", activeTopBar, "TOPLEFT", 14, -54)
   btnQueryOwned:SetScript("OnClick", function()
     if not state.isAHOpen then
@@ -6291,8 +6386,8 @@ local function BuildMainUI()
     H.SetStatus("Запрашиваю полный список твоих активных и проданных лотов у сервера...", 0.3, 0.85, 1.0)
   end)
 
-  refs.checkUndercutBtn = H.CreateFlatButton(activeTopBar, 174, 26, "Проверить перебития", 0.44, 0.24, 0.14)
-  refs.checkUndercutBtn:SetPoint("LEFT", btnQueryOwned, "RIGHT", 10, 0)
+  refs.checkUndercutBtn = H.CreateFlatButton(activeTopBar, 158, 26, "Проверить перебития", 0.44, 0.24, 0.14)
+  refs.checkUndercutBtn:SetPoint("LEFT", btnQueryOwned, "RIGHT", 8, 0)
   refs.checkUndercutBtn:SetScript("OnClick", function()
     if NS.Scanner.IsRunning() then
       NS.Scanner.Stop()
@@ -6332,9 +6427,48 @@ local function BuildMainUI()
       function()
         refs.checkUndercutBtn:SetText("Проверить перебития")
         refs.checkUndercutBtn:SetBackdropColor(0.44, 0.24, 0.14, 1.0)
-        H.SetStatus("Перебития проверены! Наведи на строку — увидишь расчёт хвоста vs перестановки.", 0.2, 0.95, 0.55)
+        H.SetStatus("Перебития проверены! Можно массово снимать кнопками справа или смотреть советы.", 0.2, 0.95, 0.55)
+        if H.UpdateActiveBatchCancelButtons then H.UpdateActiveBatchCancelButtons() end
       end
     )
+  end)
+
+  refs.cancelUndercutBtn = H.CreateFlatButton(activeTopBar, 166, 26, "Снять «Перебили» (0)", 0.16, 0.18, 0.22)
+  refs.cancelUndercutBtn:SetPoint("LEFT", refs.checkUndercutBtn, "RIGHT", 8, 0)
+  refs.cancelUndercutBtn:Disable()
+  refs.cancelUndercutBtn:SetScript("OnClick", function()
+    H.CancelNextInActiveQueue("undercut")
+  end)
+  refs.cancelUndercutBtn:SetScript("OnEnter", function(self)
+    if self:IsEnabled() then self:SetBackdropBorderColor(1.0, 0.35, 0.35, 1.0) end
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Отменить все перебитые лоты (1 клик = 1 лот)", 1.0, 0.45, 0.45)
+    GameTooltip:AddLine("Просто кликай в одну точку — каждый клик снимает следующий", 0.9, 0.9, 0.9)
+    GameTooltip:AddLine("перебитый лот (ПЕРЕСТАВИТЬ / КУПИ ХВОСТ / ЖДИ в минус).", 0.85, 0.85, 0.9)
+    GameTooltip:Show()
+  end)
+  refs.cancelUndercutBtn:SetScript("OnLeave", function(self)
+    self:SetBackdropBorderColor(0.28, 0.35, 0.44, 1.0)
+    GameTooltip:Hide()
+  end)
+
+  refs.cancelWaitBtn = H.CreateFlatButton(activeTopBar, 154, 26, "Снять «Жди ...» (0)", 0.16, 0.18, 0.22)
+  refs.cancelWaitBtn:SetPoint("LEFT", refs.cancelUndercutBtn, "RIGHT", 8, 0)
+  refs.cancelWaitBtn:Disable()
+  refs.cancelWaitBtn:SetScript("OnClick", function()
+    H.CancelNextInActiveQueue("wait")
+  end)
+  refs.cancelWaitBtn:SetScript("OnEnter", function(self)
+    if self:IsEnabled() then self:SetBackdropBorderColor(1.0, 0.78, 0.30, 1.0) end
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Отменить все лоты «Жди продажу» (1 клик = 1 лот)", 1.0, 0.82, 0.35)
+    GameTooltip:AddLine("Просто кликай в одну точку — каждый клик снимает следующий", 0.9, 0.9, 0.9)
+    GameTooltip:AddLine("неперебитый лот со статусом «Жди ...».", 0.85, 0.85, 0.9)
+    GameTooltip:Show()
+  end)
+  refs.cancelWaitBtn:SetScript("OnLeave", function(self)
+    self:SetBackdropBorderColor(0.28, 0.35, 0.44, 1.0)
+    GameTooltip:Hide()
   end)
 
   -- === Верхняя панель вкладки «Снайпер» (накопительный список купленных и избранных лотов) ===
