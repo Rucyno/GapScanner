@@ -2201,11 +2201,12 @@ function H.RecommendDuration2or8(itemID, qty, expectedProfit, itemMeta)
 end
 
 -- Пакетная отмена лотов в «Моих лотах» (1 клик = 1 реально подтверждённая отмена, с уважением к троттлингу WoW!)
--- kind == "undercut" -> все перебитые (levelsAhead > 0: ПЕРЕСТАВИТЬ / КУПИ ХВОСТ / ЖДИ в минус)
--- kind == "wait"     -> все неперебитые «Жди продажу» (code == "FIRST", в таблице «Жди ...»)
+-- kind == "repost" -> ТОЛЬКО перебитые со статусом «ПЕРЕСТАВИТЬ» (code == "REPOST")
+-- kind == "hold"   -> ТОЛЬКО перебитые со статусом «ЖДИ (в минус)» (code == "HOLD")
+-- Зелёные «Жди продажу» (FIRST) и голубые «КУПИ ХВОСТ» (BUY_TAIL) НЕ трогаем!
 function H.BuildActiveCancelQueues()
-  local undercutQ = {}
-  local waitQ = {}
+  local repostQ = {}
+  local holdQ = {}
   local nowT = time()
   state.confirmedCanceledIds = state.confirmedCanceledIds or {}
   for aid, ts in pairs(state.confirmedCanceledIds) do
@@ -2214,16 +2215,16 @@ function H.BuildActiveCancelQueues()
     end
   end
   if state.viewMode ~= "active" then
-    return undercutQ, waitQ
+    return repostQ, holdQ
   end
   for _, row in ipairs(state.deals or {}) do
     if row and row.isOwnedRow and row.lot and row.lot.status == 0 and row.analysis then
       local an = row.analysis
       local target = nil
-      if (an.levelsAhead or 0) > 0 then
-        target = undercutQ
-      elseif an.code == "FIRST" then
-        target = waitQ
+      if an.code == "REPOST" then
+        target = repostQ
+      elseif an.code == "HOLD" then
+        target = holdQ
       end
       if target then
         local ids = row.lot.auctionIDs
@@ -2239,33 +2240,33 @@ function H.BuildActiveCancelQueues()
       end
     end
   end
-  return undercutQ, waitQ
+  return repostQ, holdQ
 end
 
 function H.UpdateActiveBatchCancelButtons()
   if not (refs.cancelUndercutBtn and refs.cancelWaitBtn) then return end
-  local uQ, wQ = H.BuildActiveCancelQueues()
+  local rQ, hQ = H.BuildActiveCancelQueues()
   local canAct = state.isAHOpen and true or false
   local busy = (state.pendingCancelAid ~= nil)
 
-  if busy and state.pendingCancelKind == "undercut" then
-    refs.cancelUndercutBtn:SetText(string.format("Снимаю... (%d)", #uQ))
+  if busy and state.pendingCancelKind == "repost" then
+    refs.cancelUndercutBtn:SetText(string.format("Снимаю... (%d)", #rQ))
     refs.cancelUndercutBtn:SetBackdropColor(0.50, 0.34, 0.08, 1.0)
     refs.cancelUndercutBtn:SetEnabled(false)
   else
-    refs.cancelUndercutBtn:SetText(string.format("Снять «Перебили» (%d)", #uQ))
-    refs.cancelUndercutBtn:SetEnabled(canAct and (not busy) and #uQ > 0)
-    refs.cancelUndercutBtn:SetBackdropColor((#uQ > 0) and 0.56 or 0.16, (#uQ > 0) and 0.14 or 0.18, (#uQ > 0) and 0.14 or 0.22, 1.0)
+    refs.cancelUndercutBtn:SetText(string.format("Снять «Переставить» (%d)", #rQ))
+    refs.cancelUndercutBtn:SetEnabled(canAct and (not busy) and #rQ > 0)
+    refs.cancelUndercutBtn:SetBackdropColor((#rQ > 0) and 0.48 or 0.16, (#rQ > 0) and 0.32 or 0.18, (#rQ > 0) and 0.08 or 0.22, 1.0)
   end
 
-  if busy and state.pendingCancelKind == "wait" then
-    refs.cancelWaitBtn:SetText(string.format("Снимаю... (%d)", #wQ))
+  if busy and state.pendingCancelKind == "hold" then
+    refs.cancelWaitBtn:SetText(string.format("Снимаю... (%d)", #hQ))
     refs.cancelWaitBtn:SetBackdropColor(0.50, 0.34, 0.08, 1.0)
     refs.cancelWaitBtn:SetEnabled(false)
   else
-    refs.cancelWaitBtn:SetText(string.format("Снять «Жди прод.» (%d)", #wQ))
-    refs.cancelWaitBtn:SetEnabled(canAct and (not busy) and #wQ > 0)
-    refs.cancelWaitBtn:SetBackdropColor((#wQ > 0) and 0.44 or 0.16, (#wQ > 0) and 0.28 or 0.18, (#wQ > 0) and 0.10 or 0.22, 1.0)
+    refs.cancelWaitBtn:SetText(string.format("Снять «ЖДИ в минус» (%d)", #hQ))
+    refs.cancelWaitBtn:SetEnabled(canAct and (not busy) and #hQ > 0)
+    refs.cancelWaitBtn:SetBackdropColor((#hQ > 0) and 0.56 or 0.16, (#hQ > 0) and 0.14 or 0.18, (#hQ > 0) and 0.14 or 0.22, 1.0)
   end
 end
 
@@ -2285,9 +2286,9 @@ function H.CancelNextInActiveQueue(kind)
       return
     end
   end
-  local uQ, wQ = H.BuildActiveCancelQueues()
-  local q = (kind == "wait") and wQ or uQ
-  local tag = (kind == "wait") and "«Жди прод.»" or "«Перебили»"
+  local rQ, hQ = H.BuildActiveCancelQueues()
+  local q = (kind == "hold") and hQ or rQ
+  local tag = (kind == "hold") and "«ЖДИ в минус»" or "«Переставить»"
   if #q == 0 then
     H.SetStatus("В группе " .. tag .. " лотов нет (сначала нажми «Проверить перебития»).", 0.9, 0.78, 0.35)
     H.UpdateActiveBatchCancelButtons()
@@ -6490,26 +6491,27 @@ local function BuildMainUI()
     )
   end)
 
-  refs.cancelUndercutBtn = H.CreateFlatButton(activeTopBar, 166, 26, "Снять «Перебили» (0)", 0.16, 0.18, 0.22)
+  refs.cancelUndercutBtn = H.CreateFlatButton(activeTopBar, 174, 26, "Снять «Переставить» (0)", 0.16, 0.18, 0.22)
   refs.cancelUndercutBtn:SetPoint("LEFT", refs.checkUndercutBtn, "RIGHT", 8, 0)
   refs.cancelUndercutBtn:Disable()
   refs.cancelUndercutBtn:SetScript("OnClick", function()
-    H.CancelNextInActiveQueue("undercut")
+    H.CancelNextInActiveQueue("repost")
   end)
   refs.cancelUndercutBtn:SetScript("OnEnter", function(self)
-    if self:IsEnabled() then self:SetBackdropBorderColor(1.0, 0.35, 0.35, 1.0) end
+    if self:IsEnabled() then self:SetBackdropBorderColor(1.0, 0.78, 0.30, 1.0) end
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:AddLine("Отменить все перебитые лоты (1 клик = 1 лот)", 1.0, 0.45, 0.45)
-    local uQ = H.BuildActiveCancelQueues()
-    if #uQ == 0 then
-      GameTooltip:AddLine("Перебитых лотов нет (или сначала нажми «Проверить перебития»).", 0.85, 0.85, 0.9)
+    GameTooltip:AddLine("Снять только жёлтые «ПЕРЕСТАВИТЬ» (1 клик = 1 лот)", 1.0, 0.82, 0.35)
+    GameTooltip:AddLine("Зелёные «Жди продажу» НЕ трогает!", 0.35, 0.95, 0.55)
+    local rQ = H.BuildActiveCancelQueues()
+    if #rQ == 0 then
+      GameTooltip:AddLine("Лотов «ПЕРЕСТАВИТЬ» нет (нажми «Проверить перебития»).", 0.85, 0.85, 0.9)
     else
       GameTooltip:AddLine("В очереди на снятие:", 0.85, 0.9, 1.0)
-      for i = 1, math.min(5, #uQ) do
-        GameTooltip:AddLine(string.format("  %d. %s (%s)", i, uQ[i].name, NS.FormatMoneyPlain(uQ[i].price)), 0.92, 0.92, 0.92)
+      for i = 1, math.min(5, #rQ) do
+        GameTooltip:AddLine(string.format("  %d. %s (%s)", i, rQ[i].name, NS.FormatMoneyPlain(rQ[i].price)), 0.92, 0.92, 0.92)
       end
-      if #uQ > 5 then
-        GameTooltip:AddLine(string.format("  ...и ещё %d шт.", #uQ - 5), 0.7, 0.78, 0.88)
+      if #rQ > 5 then
+        GameTooltip:AddLine(string.format("  ...и ещё %d шт.", #rQ - 5), 0.7, 0.78, 0.88)
       end
     end
     GameTooltip:Show()
@@ -6519,26 +6521,27 @@ local function BuildMainUI()
     GameTooltip:Hide()
   end)
 
-  refs.cancelWaitBtn = H.CreateFlatButton(activeTopBar, 158, 26, "Снять «Жди прод.» (0)", 0.16, 0.18, 0.22)
+  refs.cancelWaitBtn = H.CreateFlatButton(activeTopBar, 174, 26, "Снять «ЖДИ в минус» (0)", 0.16, 0.18, 0.22)
   refs.cancelWaitBtn:SetPoint("LEFT", refs.cancelUndercutBtn, "RIGHT", 8, 0)
   refs.cancelWaitBtn:Disable()
   refs.cancelWaitBtn:SetScript("OnClick", function()
-    H.CancelNextInActiveQueue("wait")
+    H.CancelNextInActiveQueue("hold")
   end)
   refs.cancelWaitBtn:SetScript("OnEnter", function(self)
-    if self:IsEnabled() then self:SetBackdropBorderColor(1.0, 0.78, 0.30, 1.0) end
+    if self:IsEnabled() then self:SetBackdropBorderColor(1.0, 0.35, 0.35, 1.0) end
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:AddLine("Отменить все неперебитые «Жди продажу» (1 клик = 1 лот)", 1.0, 0.82, 0.35)
-    local _, wQ = H.BuildActiveCancelQueues()
-    if #wQ == 0 then
-      GameTooltip:AddLine("Таких лотов нет (или сначала нажми «Проверить перебития»).", 0.85, 0.85, 0.9)
+    GameTooltip:AddLine("Снять только красные «ЖДИ (в минус)» (1 клик = 1 лот)", 1.0, 0.45, 0.45)
+    GameTooltip:AddLine("Зелёные «Жди продажу» НЕ трогает!", 0.35, 0.95, 0.55)
+    local _, hQ = H.BuildActiveCancelQueues()
+    if #hQ == 0 then
+      GameTooltip:AddLine("Лотов «ЖДИ (в минус)» нет (нажми «Проверить перебития»).", 0.85, 0.85, 0.9)
     else
       GameTooltip:AddLine("В очереди на снятие:", 0.85, 0.9, 1.0)
-      for i = 1, math.min(5, #wQ) do
-        GameTooltip:AddLine(string.format("  %d. %s (%s)", i, wQ[i].name, NS.FormatMoneyPlain(wQ[i].price)), 0.92, 0.92, 0.92)
+      for i = 1, math.min(5, #hQ) do
+        GameTooltip:AddLine(string.format("  %d. %s (%s)", i, hQ[i].name, NS.FormatMoneyPlain(hQ[i].price)), 0.92, 0.92, 0.92)
       end
-      if #wQ > 5 then
-        GameTooltip:AddLine(string.format("  ...и ещё %d шт.", #wQ - 5), 0.7, 0.78, 0.88)
+      if #hQ > 5 then
+        GameTooltip:AddLine(string.format("  ...и ещё %d шт.", #hQ - 5), 0.7, 0.78, 0.88)
       end
     end
     GameTooltip:Show()
