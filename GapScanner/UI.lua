@@ -23,13 +23,13 @@ local BACKDROP_MAIN = {
 
 local DEFAULT_DB = {
   minProfitSilver = 5,
-  maxBudgetGold = 4,
-  maxBuyQty = 20,
+  maxBudgetGold = 10,
+  maxBuyQty = 40,
   minWallQty = 5,     -- Мин. стена для обычных товаров (< 1g)
   minWallQtyRich = 3, -- Мин. стена для дорогих товаров (>= 1g)
   autoLimit = true,   -- Сбалансированный авто-лимит под спрос (~11% от 8ч оборота + анти-перезакуп)
   skipCheap = true,   -- Пропускать нежизнеспособную мелочь для ускорения скана
-  onlyHot = true,     -- Фильтр «Только ходовые» (spd >= 250 и выкуп >= 40%)
+  onlyHot = false,    -- Фильтр «Только ходовые» (spd >= 250 и выкуп >= 40%)
   noHighs = true,     -- Защита «Без хаёв»: умный порог (>+30% по базе 3+ дней/TSM, >+65% если данных мало)
   autoOpen = true,    -- Автоматически открывать окно GapScanner при открытии аукциона
   uiScale = 1.15,     -- Масштаб всего окна (иконок, шрифтов, кнопок): 0.80 .. 1.50
@@ -37,21 +37,20 @@ local DEFAULT_DB = {
   winHeight = 666,    -- Высота рабочей области окна
   colWidths = nil,    -- Ручные / автоподстроенные ширины столбцов (как в Excel)
   sellDuration = 2,   -- 1 = 2ч, 2 = 8ч, 3 = 24ч (точные сроки WoW Forever!)
-  sniperInterval = 15,-- Интервал цикла «Скальпинг» по списку (5..60 сек)
-  autoAddBoughtToSniper = false, -- не засорять «Скальпинг» случайными разовыми покупками
-  autoFeedScalpFromScan = true,  -- после полного скана автоматически собирать лучшие безопасные дырки из разных групп в «Скальпинг»!
-  watchlist = {},     -- [itemID] = { name, addedAt, buys, cat, source } — рабочий список вкладки «Скальпинг»
+  sniperInterval = 15,-- Интервал цикла «Снайпер» по вотчлисту (5..60 сек)
+  autoAddBoughtToSniper = true, -- автоматически добавлять купленные товары в накопительный список «Снайпера»
+  watchlist = {},     -- [itemID] = { name, addedAt, buys } или true — накопительный список для «Снайпера»
   priceHistory = {},  -- [itemID][dayKey] = { min, p50, n } — локальная история цен (30д + сжатие)
   buyHistory = {},    -- [itemID] = { avgUnit = copper, lastUnit = copper, qty = n, ts = time() }
   vendorBought = {},  -- [itemID] = true — предметы, купленные у NPC-вендоров (не лезут в «Сумку»)
   ledger = {},        -- Журнал сделок (buy/sell/post/dep_loss)
   categories = {
     crates = true,
-    enchant = false,
-    ore = true,
-    herbs = true,
+    enchant = true,
+    ore = false,
+    herbs = false,
     cloth_leather = false,
-    consumables = true,
+    consumables = false,
     food_buffs = false,
     parts_other = false,
   },
@@ -227,27 +226,18 @@ function H.EnsureDB()
   GapScannerDB.watchlist = GapScannerDB.watchlist or {}
   GapScannerDB.priceHistory = GapScannerDB.priceHistory or {}
   if GapScannerDB.noHighs == nil then GapScannerDB.noHighs = true end
-  if GapScannerDB.autoFeedScalpFromScan == nil then GapScannerDB.autoFeedScalpFromScan = true end
 
-  -- Одноразовая перенастройка на «Спокойный скальпинг» + чистая Золотая 20-ка во вкладке «Скальпинг»
-  -- (срабатывает 1 раз при следующем /reload; потом все твои ручные правки сохраняются!)
-  if not GapScannerDB.calmScalpV2Applied then
-    GapScannerDB.calmScalpV2Applied = true
+  -- Одноразовое применение спокойных настроек (при следующем /reload или релоге; ручные правки потом не затираются!)
+  if not GapScannerDB.calmPresetV03Applied then
     GapScannerDB.calmPresetV03Applied = true
     GapScannerDB.minProfitSilver = 5
-    GapScannerDB.maxBudgetGold = 4
-    GapScannerDB.maxBuyQty = 20
+    GapScannerDB.maxBudgetGold = 3
+    GapScannerDB.maxBuyQty = 15
     GapScannerDB.skipCheap = true
     GapScannerDB.onlyHot = true
     GapScannerDB.autoLimit = true
-    GapScannerDB.noHighs = true
-    GapScannerDB.autoAddBoughtToSniper = false
-    GapScannerDB.autoFeedScalpFromScan = true
     for ck in pairs(DEFAULT_DB.categories) do
-      GapScannerDB.categories[ck] = (ck == "crates" or ck == "consumables" or ck == "ore" or ck == "herbs")
-    end
-    if NS.Sniper and NS.Sniper.ApplyGoldenPreset then
-      NS.Sniper.ApplyGoldenPreset(GapScannerDB)
+      GapScannerDB.categories[ck] = (ck == "crates" or ck == "enchant" or ck == "food_buffs")
     end
   end
 
@@ -1001,24 +991,12 @@ end
 local DURATION_LABELS = { [1] = "2ч", [2] = "8ч", [3] = "24ч" }
 
 -- Показывает подробный тултип расчёта прибыли/убытка с учётом цены покупки, 5% комиссии и депозита на выбранный срок
--- Сколько штук выставлять из сумки (читает поле «Шт» и мягко ограничивает 1..bagCount)
-function H.GetSelectedSellQty(itemID)
-  local id = itemID or state.selectedItemID
-  local bagQty = (id and GetItemCountSafe and GetItemCountSafe(id, false)) or 0
-  if bagQty <= 0 then return 0, 0 end
-  local raw = refs.sellQtyInput and tonumber(refs.sellQtyInput:GetText())
-  if raw and raw >= 1 then
-    return math.min(bagQty, math.floor(raw)), bagQty
-  end
-  return bagQty, bagQty
-end
-
 function H.ShowSellProfitTooltip(ownerFrame, previewDuration)
   local itemID = state.selectedItemID
   if not itemID then return end
 
-  local selQty, qty = H.GetSelectedSellQty(itemID)
-  local calcQty = selQty > 0 and selQty or 1
+  local qty = (GetItemCountSafe and GetItemCountSafe(itemID, false)) or 0
+  local calcQty = qty > 0 and qty or 1
   local rawPrice = (refs.sellPriceInput and refs.sellPriceInput:GetText() or ""):gsub(",", "."):gsub("%s+", "")
   local silverVal = tonumber(rawPrice)
   local sellUnit = (silverVal and silverVal > 0) and math.floor(silverVal * 100 + 0.5) or 0
@@ -1794,7 +1772,7 @@ function H.RebuildDealsAndRefresh()
     end)
     if refs.sniperHdrText then
       refs.sniperHdrText:SetText(string.format(
-        "|cffffd100Скальпинг (%d)|r  |cff94a3b8— дырок сейчас: |cff34d399%d|r • ПКМ = убрать|r",
+        "|cffffd100Снайпер (%d)|r  |cff94a3b8— накопительный список (дырок сейчас: |cff34d399%d|r • ПКМ по строке = убрать)|r",
         #ids, hitsCount
       ))
     end
@@ -2848,13 +2826,11 @@ function H.UpdateSellDepositLine(explicitItemID, explicitQty, explicitTotalProfi
   end
   local dur = (state.db and state.db.sellDuration) or 2
   local durLbl = DURATION_LABELS[dur] or "8ч"
-  local selQty, inBag = H.GetSelectedSellQty(itemID)
+  local inBag = (GetItemCountSafe and GetItemCountSafe(itemID, false)) or 0
   local qty = explicitQty
   local totProf = explicitTotalProfit
   if (not qty or qty <= 0) then
-    if selQty > 0 then
-      qty = selQty
-    elseif inBag > 0 then
+    if inBag > 0 then
       qty = inBag
     else
       local entry = state.scannedData[itemID]
@@ -3808,21 +3784,6 @@ function UI.RefreshRightPanel()
       H.UpdateDurationButtonsVisual()
     end
   end
-  if refs.sellQtyInput then
-    if bagCount <= 0 then
-      refs.sellQtyInput:SetText("0")
-      state.lastSellQtyItemID = itemID
-    elseif state.lastSellQtyItemID ~= itemID then
-      refs.sellQtyInput:SetText(tostring(bagCount))
-      state.lastSellQtyItemID = itemID
-    else
-      local curQ = tonumber(refs.sellQtyInput:GetText())
-      if not curQ or curQ <= 0 or curQ > bagCount then
-        refs.sellQtyInput:SetText(tostring(bagCount))
-      end
-    end
-  end
-  local activePostQty = H.GetSelectedSellQty(itemID)
   if suggestedSellCopper > 0 then
     -- В поле цены показываем в серебре с сотыми (например 13.00 = 13s 00c)
     refs.sellPriceInput:SetText(string.format("%.2f", suggestedSellCopper / 100))
@@ -3830,17 +3791,14 @@ function UI.RefreshRightPanel()
     refs.sellPriceInput:SetText("")
   end
   refs.sellPostBtn:SetEnabled(bagCount > 0 and suggestedSellCopper > 0)
-  if refs.sellQty10Btn then refs.sellQty10Btn:SetEnabled(bagCount > 0) end
-  if refs.sellQty20Btn then refs.sellQty20Btn:SetEnabled(bagCount > 0) end
-  if refs.sellQtyAllBtn then refs.sellQtyAllBtn:SetEnabled(bagCount > 0) end
   if refs.watchToggleBtn then
     local isW = state.db and state.db.watchlist and state.db.watchlist[itemID]
-    refs.watchToggleBtn:SetText(isW and "[*] Скальп" or "[ ] В Скальп")
+    refs.watchToggleBtn:SetText(isW and "[*] Снайпер" or "[ ] Снайпер")
     refs.watchToggleBtn:SetBackdropColor(isW and 0.36 or 0.12, isW and 0.28 or 0.16, isW and 0.08 or 0.22, 1.0)
     refs.watchToggleBtn:Show()
     refs.watchToggleBtn:Enable()
   end
-  H.UpdateSellDepositLine(itemID, (activePostQty > 0 and activePostQty) or (deal and deal.buyQty) or 1, deal and deal.totalProfit or nil)
+  H.UpdateSellDepositLine(itemID, (bagCount > 0 and bagCount) or (deal and deal.buyQty) or 1, deal and deal.totalProfit or nil)
 end
 
 -- Построить список товаров из выбранных категорий (+ A5 мягкий фильтр жизнеспособности и приоритет ликвидных сверху!)
@@ -3974,15 +3932,7 @@ function H.StartFullScan()
           NS.Match3.SetScanStatus(string.format("Скан остановлен • Дырок: %d", #state.deals))
         end
       else
-        local addedNote = ""
-        if state.db and state.db.autoFeedScalpFromScan ~= false and NS.Sniper and NS.Sniper.MergeFromScan and #state.deals > 0 then
-          local addedCnt, totW = NS.Sniper.MergeFromScan(state.db, state.deals, 25, 5)
-          if refs.updateSniperVisualFn then refs.updateSniperVisualFn() end
-          if addedCnt > 0 then
-            addedNote = string.format(" • В «Скальпинг» +%d (всего %d)", addedCnt, totW)
-          end
-        end
-        H.SetStatus(string.format("Готово! Проверено %d товаров%s • Найдено дырок: %d%s", totalCount, skipNote, #state.deals, addedNote), 0.2, 0.9, 0.55)
+        H.SetStatus(string.format("Готово! Проверено %d товаров%s • Найдено дырок: %d", totalCount, skipNote, #state.deals), 0.2, 0.9, 0.55)
         if NS.Match3 and NS.Match3.SetScanStatus then
           NS.Match3.SetScanStatus(string.format("|cff34d399Скан готов! Найдено дырок: %d|r", #state.deals))
         end
@@ -4830,40 +4780,23 @@ local function BuildMainUI()
   end)
   UpdateAllCatsButtonLabel()
 
-  local btnSafeCats = H.CreateFlatButton(catBar, 108, 22, "Спокойный скальп", 0.08, 0.34, 0.28)
+  local btnSafeCats = H.CreateFlatButton(catBar, 96, 22, "Безопасный", 0.08, 0.34, 0.28)
   btnSafeCats:SetPoint("RIGHT", btnAllCats, "LEFT", -6, 0)
   btnSafeCats:SetScript("OnClick", function()
-    state.db.minProfitSilver = 5
-    state.db.maxBudgetGold = 4
-    state.db.maxBuyQty = 20
-    state.db.autoLimit = true
-    state.db.noHighs = true
-    state.db.onlyHot = true
-    state.db.skipCheap = true
     for _, cat in ipairs(NS.Catalog.Categories) do
-      local on = (cat.key == "crates" or cat.key == "consumables" or cat.key == "ore" or cat.key == "herbs")
+      local on = (cat.key == "crates" or cat.key == "enchant")
       state.db.categories[cat.key] = on
       if catCheckboxes[cat.key] then catCheckboxes[cat.key]:SetChecked(on) end
     end
-    if refs.minProfitInput then refs.minProfitInput:SetText("5") end
-    if refs.maxBudgetInput then refs.maxBudgetInput:SetText("4") end
-    if refs.maxQtyInput then refs.maxQtyInput:SetText("20") end
-    if refs.autoLimitCb then refs.autoLimitCb:SetChecked(true) end
-    if refs.noHighsCb then refs.noHighsCb:SetChecked(true) end
-    if refs.hotCb then refs.hotCb:SetChecked(true) end
-    if refs.skipCb then refs.skipCb:SetChecked(true) end
-    H.UpdatePresetButtonsVisual()
     UpdateAllCatsButtonLabel()
     H.RebuildDealsAndRefresh()
-    H.SetStatus("Режим «Спокойный скальп»: Ящики+Химия+Руда+Травы • от 5s • до 4g • макс 20 шт • Ходовые + Без хаёв!", 0.25, 0.95, 0.55)
+    H.SetStatus("Выбран «Безопасный набор»: Ящики (депозит 1c) + Распыл!", 0.25, 0.95, 0.55)
   end)
   btnSafeCats:SetScript("OnEnter", function(self)
     self:SetBackdropBorderColor(0.0, 0.9, 1.0, 1.0)
     GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-    GameTooltip:AddLine("Пресет «Спокойный скальпинг» (без зависаний!)", 0.25, 0.95, 0.55)
-    GameTooltip:AddLine("• Категории: Ящики + Химия + Руда/Камни + Травы", 0.9, 0.9, 0.9)
-    GameTooltip:AddLine("• Лимиты: профит >= 5s, бюджет <= 4g, макс. 20 шт", 0.85, 0.92, 1.0)
-    GameTooltip:AddLine("• Защиты: Ходовые + Авто-лимит + Без хаёв!", 0.35, 0.95, 0.65)
+    GameTooltip:AddLine("Безопасный набор категорий", 0.25, 0.95, 0.55)
+    GameTooltip:AddLine("Включает только Ящики (депозит 1c) и Распыл — минимум риска по залогам!", 0.9, 0.9, 0.9)
     GameTooltip:Show()
   end)
   btnSafeCats:SetScript("OnLeave", function(self)
@@ -4929,7 +4862,7 @@ local function BuildMainUI()
     end
     if sideTabBtns and sideTabBtns.sniper and sideTabBtns.sniper.label then
       local clr = (state.viewMode == "sniper") and "|cffffffff" or "|cffffd100"
-      sideTabBtns.sniper.label:SetText(string.format("%sСкальп (%d)|r", clr, cnt))
+      sideTabBtns.sniper.label:SetText(string.format("%sСнайпер (%d)|r", clr, cnt))
     end
   end
 
@@ -6016,11 +5949,11 @@ local function BuildMainUI()
 
   refs.sniperHdrText = sniperTopBar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
   refs.sniperHdrText:SetPoint("TOPLEFT", sniperTopBar, "TOPLEFT", 14, -10)
-  refs.sniperHdrText:SetText("|cffffd100Скальпинг (0)|r  |cff94a3b8— дырок сейчас: 0 • ПКМ = убрать|r")
+  refs.sniperHdrText:SetText("|cffffd100Снайпер (0)|r  |cff94a3b8— накопительный список (ПКМ по строке = убрать)|r")
 
-  -- Правый ряд сверху: кнопки управления списком (ТОП-20 База / + Из скана / + Из сумки / Импорт / Очистить)
+  -- Правый ряд сверху: кнопки управления списком (+ Из сумки / Импорт-Экспорт / Очистить)
   local clearConfirmAt = 0
-  local btnSniperClear = H.CreateFlatButton(sniperTopBar, 72, 22, "Очистить", 0.42, 0.14, 0.14)
+  local btnSniperClear = H.CreateFlatButton(sniperTopBar, 78, 22, "Очистить", 0.42, 0.14, 0.14)
   btnSniperClear:SetPoint("TOPRIGHT", sniperTopBar, "TOPRIGHT", -12, -8)
   btnSniperClear:SetScript("OnClick", function(self)
     local nowT = (GetTime and GetTime()) or time()
@@ -6031,12 +5964,12 @@ local function BuildMainUI()
       if NS.Sniper then NS.Sniper.Clear(state.db) end
       UpdateSniperBtnVisual()
       H.RebuildDealsAndRefresh()
-      H.SetStatus("Список «Скальпинга» полностью очищен.", 1.0, 0.78, 0.35)
+      H.SetStatus("Список «Снайпера» полностью очищен.", 1.0, 0.78, 0.35)
     else
       clearConfirmAt = nowT
       self:SetText("Точно?")
       self:SetBackdropColor(0.75, 0.16, 0.16, 1.0)
-      H.SetStatus("Нажми «Точно?» ещё раз в течение 4 сек, чтобы очистить весь список Скальпинга.", 1.0, 0.55, 0.35)
+      H.SetStatus("Нажми «Точно?» ещё раз в течение 4 сек, чтобы очистить весь список Снайпера.", 1.0, 0.55, 0.35)
       if C_Timer and C_Timer.After then
         C_Timer.After(4.1, function()
           if clearConfirmAt > 0 and (((GetTime and GetTime()) or time()) - clearConfirmAt) >= 4.0 then
@@ -6049,8 +5982,8 @@ local function BuildMainUI()
     end
   end)
 
-  local btnSniperIO = H.CreateFlatButton(sniperTopBar, 88, 22, "Импорт/Эксп", 0.24, 0.18, 0.42)
-  btnSniperIO:SetPoint("RIGHT", btnSniperClear, "LEFT", -5, 0)
+  local btnSniperIO = H.CreateFlatButton(sniperTopBar, 118, 22, "Импорт / Экспорт", 0.24, 0.18, 0.42)
+  btnSniperIO:SetPoint("RIGHT", btnSniperClear, "LEFT", -6, 0)
   btnSniperIO:SetScript("OnClick", function()
     if NS.Sniper and NS.Sniper.OpenImportExportModal then
       NS.Sniper.OpenImportExportModal(state.db, function()
@@ -6060,8 +5993,8 @@ local function BuildMainUI()
     end
   end)
 
-  local btnSniperBag = H.CreateFlatButton(sniperTopBar, 82, 22, "+ Из сумки", 0.08, 0.38, 0.48)
-  btnSniperBag:SetPoint("RIGHT", btnSniperIO, "LEFT", -5, 0)
+  local btnSniperBag = H.CreateFlatButton(sniperTopBar, 92, 22, "+ Из сумки", 0.08, 0.38, 0.48)
+  btnSniperBag:SetPoint("RIGHT", btnSniperIO, "LEFT", -6, 0)
   btnSniperBag:SetScript("OnClick", function()
     if NS.Sniper and NS.Sniper.OpenBagPickerModal then
       NS.Sniper.OpenBagPickerModal(state.db, function()
@@ -6071,60 +6004,7 @@ local function BuildMainUI()
     end
   end)
 
-  local btnSniperFromScan = H.CreateFlatButton(sniperTopBar, 82, 22, "+ Из скана", 0.08, 0.44, 0.34)
-  btnSniperFromScan:SetPoint("RIGHT", btnSniperBag, "LEFT", -5, 0)
-  btnSniperFromScan:SetScript("OnClick", function()
-    local scanDeals = {}
-    local cfg = H.GetCurrentConfig()
-    for iid, entry in pairs(state.scannedData or {}) do
-      if entry and entry.item and entry.levels then
-        local d = NS.Analyzer.AnalyzeOrderBook(entry.levels, H.BuildItemAnalyzeConfig(entry.item, cfg, false))
-        if d then
-          local avgBuy = (d.buyQty and d.buyQty > 0) and math.floor((d.totalCost or 0) / d.buyQty + 0.5) or (d.firstPrice or 0)
-          local _, _, _, isHigh, isLow = H.EvalHighsRisk(iid, entry.item, avgBuy)
-          d.item = entry.item
-          d.isHigh = isHigh
-          d.isLow = isLow
-          table.insert(scanDeals, d)
-        end
-      end
-    end
-    if #scanDeals == 0 then
-      H.SetStatus("Сначала сделай скан во вкладке «Скупка» — и я заберу лучшие безопасные лоты сюда!", 1.0, 0.78, 0.30)
-      return
-    end
-    local added, tot = NS.Sniper.MergeFromScan(state.db, scanDeals, 25, 5)
-    UpdateSniperBtnVisual()
-    H.RebuildDealsAndRefresh()
-    H.SetStatus(string.format("Из последнего скана добавлено +%d лучших лотов из разных групп (всего в Скальпинге: %d)!", added, tot), 0.25, 0.95, 0.55)
-  end)
-
-  local btnGolden20 = H.CreateFlatButton(sniperTopBar, 92, 22, "ТОП-20 База", 0.48, 0.32, 0.06)
-  btnGolden20:SetPoint("RIGHT", btnSniperFromScan, "LEFT", -5, 0)
-  btnGolden20:SetScript("OnClick", function()
-    if NS.Sniper and NS.Sniper.ApplyGoldenPreset then
-      local cnt = NS.Sniper.ApplyGoldenPreset(state.db)
-      UpdateSniperBtnVisual()
-      H.RebuildDealsAndRefresh()
-      H.SetStatus(string.format("Собрана чистая «Золотая %d-ка» для спокойного скальпинга! Жми «Скан списка»!", cnt), 1.0, 0.85, 0.25)
-    end
-  end)
-  btnGolden20:SetScript("OnEnter", function(self)
-    self:SetBackdropBorderColor(1.0, 0.85, 0.25, 1.0)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:AddLine("Собрать проверенную «Золотую 20-ку»", 1.0, 0.85, 0.25)
-    GameTooltip:AddLine("Заменяет список на 20 самых быстрых и прибыльных товаров:", 0.9, 0.9, 0.9)
-    GameTooltip:AddLine("• 8 лучших ящиков (деп 1c) + 2 запечатанных задания", 0.35, 0.95, 0.65)
-    GameTooltip:AddLine("• Аквамарин, Уранинит, Звездный рубин, Торий", 0.4, 0.85, 1.0)
-    GameTooltip:AddLine("• Зелье маны, Огненная вода, Хилпот, Слезы Артаса, Сансам, Ключ", 0.85, 0.85, 0.95)
-    GameTooltip:Show()
-  end)
-  btnGolden20:SetScript("OnLeave", function(self)
-    self:SetBackdropBorderColor(0.28, 0.35, 0.44, 1.0)
-    GameTooltip:Hide()
-  end)
-
-  -- Нижний ряд sniperTopBar: Скан списка | Авто (15с) | сек | Авто из скана | + Добавить по имени / Shift+клик
+  -- Нижний ряд sniperTopBar: Скан списка | Авто (15с) | сек | Авто из покупок | + Добавить по имени / Shift+клик
   refs.sniperScanAllBtn = H.CreateFlatButton(sniperTopBar, 112, 26, "Скан списка", 0.0, 0.48, 0.56)
   refs.sniperScanAllBtn:SetPoint("TOPLEFT", sniperTopBar, "TOPLEFT", 14, -50)
   refs.sniperScanAllBtn:SetScript("OnClick", function()
@@ -6160,26 +6040,18 @@ local function BuildMainUI()
     end
   end)
 
-  local autoFeedCb = CreateFrame("CheckButton", nil, sniperTopBar, "UICheckButtonTemplate")
-  refs.autoFeedScalpCb = autoFeedCb
-  autoFeedCb:SetSize(22, 22)
-  autoFeedCb:SetPoint("LEFT", sniperSec2, "RIGHT", 10, 0)
-  autoFeedCb:SetChecked(state.db.autoFeedScalpFromScan ~= false)
-  local autoFeedLbl = autoFeedCb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  autoFeedLbl:SetPoint("LEFT", autoFeedCb, "RIGHT", 2, 0)
-  autoFeedLbl:SetText("|cff34d399Авто из скана|r")
-  autoFeedCb:SetScript("OnClick", function(self)
-    state.db.autoFeedScalpFromScan = self:GetChecked() and true or false
-    H.SetStatus(state.db.autoFeedScalpFromScan and "После полного скана в «Скупке» лучшие безопасные сделки сами попадут в «Скальпинг»!" or "Авто-пополнение из полного скана выключено.", 0.3, 0.85, 1.0)
+  local autoAddCb = CreateFrame("CheckButton", nil, sniperTopBar, "UICheckButtonTemplate")
+  refs.autoAddBoughtCb = autoAddCb
+  autoAddCb:SetSize(22, 22)
+  autoAddCb:SetPoint("LEFT", sniperSec2, "RIGHT", 12, 0)
+  autoAddCb:SetChecked(state.db.autoAddBoughtToSniper ~= false)
+  local autoAddLbl = autoAddCb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  autoAddLbl:SetPoint("LEFT", autoAddCb, "RIGHT", 2, 0)
+  autoAddLbl:SetText("Авто из покупок")
+  autoAddCb:SetScript("OnClick", function(self)
+    state.db.autoAddBoughtToSniper = self:GetChecked() and true or false
+    H.SetStatus(state.db.autoAddBoughtToSniper and "Купленные товары будут сами добавляться в «Снайпер»!" or "Автодобавление купленных товаров в «Снайпер» выключено.", 0.3, 0.85, 1.0)
   end)
-  autoFeedCb:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:AddLine("Авто-пополнение «Скальпинга» из полного скана", 0.25, 0.95, 0.55)
-    GameTooltip:AddLine("После завершения скана в «Скупке» автоматически подбирает сюда", 0.9, 0.9, 0.9)
-    GameTooltip:AddLine("лучшие безопасные товары из разных групп (лимит 25 шт, не более 5 из 1 группы).", 0.8, 0.9, 1.0)
-    GameTooltip:Show()
-  end)
-  autoFeedCb:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   local btnSniperAdd = H.CreateFlatButton(sniperTopBar, 76, 24, "+ Добавить", 0.08, 0.44, 0.30)
   btnSniperAdd:SetPoint("TOPRIGHT", sniperTopBar, "TOPRIGHT", -12, -51)
@@ -6219,7 +6091,7 @@ local function BuildMainUI()
   -- === БОКОВЫЕ ЗАКЛАДКИ СПРАВА ОТ ОКНА (Скупка / Снайпер / Продажа / Мои лоты / Спрос / Итоги / Профессии / Ящики) ===
   local tabDefs = {
     { key = "gaps",   label = "Скупка",    r = 0.00, g = 0.44, b = 0.54, subtitle = "Скупка" },
-    { key = "sniper", label = "Скальп",    r = 0.52, g = 0.34, b = 0.06, subtitle = "Скальпинг (ТОП-список)" },
+    { key = "sniper", label = "Снайпер",   r = 0.52, g = 0.34, b = 0.06, subtitle = "Снайпер" },
     { key = "bag",    label = "Продажа",   r = 0.08, g = 0.34, b = 0.56, subtitle = "Продажа" },
     { key = "active", label = "Мои лоты",  r = 0.46, g = 0.24, b = 0.14, subtitle = "Мои лоты" },
     { key = "demand", label = "Спрос",     r = 0.08, g = 0.38, b = 0.28, subtitle = "Спрос" },
@@ -6236,7 +6108,7 @@ local function BuildMainUI()
       if tb then
         local txt = td.label
         if td.key == "sniper" then
-          txt = string.format("Скальп (%d)", CountWatchlist())
+          txt = string.format("Снайпер (%d)", CountWatchlist())
         end
         if state.viewMode == td.key then
           tb:SetWidth(96)
@@ -6861,12 +6733,12 @@ local function BuildMainUI()
   refs.cancelBuyBtn:Hide()
   refs.cancelBuyBtn:SetScript("OnClick", function() H.CancelPendingPurchase(false) end)
 
-  -- Блок ПРОДАЖИ ИЗ СУМКИ (с выбором точного количества пачки: 10 | 20 | Все или вручную!)
+  -- Блок ПРОДАЖИ ИЗ СУМКИ
   local sellBox = CreateFrame("Frame", nil, rightPanel, "BackdropTemplate")
   refs.sellBox = sellBox
   sellBox:SetPoint("TOPLEFT", 8, -340)
   sellBox:SetPoint("TOPRIGHT", -8, -340)
-  sellBox:SetHeight(108)
+  sellBox:SetHeight(84)
   sellBox:SetBackdrop(BACKDROP_MAIN)
   sellBox:SetBackdropColor(0.06, 0.10, 0.16, 0.9)
   sellBox:SetBackdropBorderColor(0.18, 0.38, 0.58, 0.9)
@@ -6929,52 +6801,8 @@ local function BuildMainUI()
     H.UpdateDurationButtonsVisual()
   end)
 
-  -- Ряд 2: выбор точного количества пачки (10 | 20 | Все или ручной ввод — чтобы удобно разгружать крупные пачки!)
-  local sqLbl = sellBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  sqLbl:SetPoint("TOPLEFT", 8, -31)
-  sqLbl:SetText("Шт:")
-
-  refs.sellQtyInput = H.CreateInputBox(sellBox, 46, 20, "0")
-  refs.sellQtyInput:SetPoint("LEFT", sqLbl, "RIGHT", 4, 0)
-  refs.sellQtyInput:SetScript("OnTextChanged", function()
-    H.UpdateSellDepositLine()
-  end)
-  refs.sellQtyInput:SetScript("OnEnterPressed", function(self)
-    self:ClearFocus()
-    local q = H.GetSelectedSellQty()
-    if q > 0 then self:SetText(tostring(q)) end
-    H.UpdateSellDepositLine()
-  end)
-
-  refs.sellQty10Btn = H.CreateFlatButton(sellBox, 36, 20, "10", 0.12, 0.22, 0.32)
-  refs.sellQty10Btn:SetPoint("LEFT", refs.sellQtyInput, "RIGHT", 5, 0)
-  refs.sellQty10Btn:SetScript("OnClick", function()
-    local _, bagQ = H.GetSelectedSellQty()
-    local q = math.max(1, math.min(bagQ, 10))
-    refs.sellQtyInput:SetText(tostring(q))
-    H.UpdateSellDepositLine()
-  end)
-
-  refs.sellQty20Btn = H.CreateFlatButton(sellBox, 36, 20, "20", 0.08, 0.34, 0.36)
-  refs.sellQty20Btn:SetPoint("LEFT", refs.sellQty10Btn, "RIGHT", 4, 0)
-  refs.sellQty20Btn:SetScript("OnClick", function()
-    local _, bagQ = H.GetSelectedSellQty()
-    local q = math.max(1, math.min(bagQ, 20))
-    refs.sellQtyInput:SetText(tostring(q))
-    H.UpdateSellDepositLine()
-  end)
-
-  refs.sellQtyAllBtn = H.CreateFlatButton(sellBox, 42, 20, "Все", 0.16, 0.20, 0.28)
-  refs.sellQtyAllBtn:SetPoint("LEFT", refs.sellQty20Btn, "RIGHT", 4, 0)
-  refs.sellQtyAllBtn:SetScript("OnClick", function()
-    local _, bagQ = H.GetSelectedSellQty()
-    refs.sellQtyInput:SetText(tostring(bagQ))
-    H.UpdateSellDepositLine()
-  end)
-
-  -- Ряд 3: цена + кнопка выставления выбранного количества
   local spLbl = sellBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  spLbl:SetPoint("TOPLEFT", 8, -58)
+  spLbl:SetPoint("TOPLEFT", 8, -34)
   spLbl:SetText("Цена (s):")
 
   refs.sellPriceInput = H.CreateInputBox(sellBox, 64, 24, "")
@@ -6985,8 +6813,8 @@ local function BuildMainUI()
 
   -- Всегда видимая строка риска депозита (без наведения мышкой, строго в 1 строку!)
   refs.sellDepositLine = sellBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  refs.sellDepositLine:SetPoint("TOPLEFT", sellBox, "TOPLEFT", 8, -88)
-  refs.sellDepositLine:SetPoint("TOPRIGHT", sellBox, "TOPRIGHT", -8, -88)
+  refs.sellDepositLine:SetPoint("TOPLEFT", sellBox, "TOPLEFT", 8, -64)
+  refs.sellDepositLine:SetPoint("TOPRIGHT", sellBox, "TOPRIGHT", -8, -64)
   refs.sellDepositLine:SetJustifyH("LEFT")
   refs.sellDepositLine:SetWordWrap(false)
   if refs.sellDepositLine.SetMaxLines then refs.sellDepositLine:SetMaxLines(1) end
@@ -7012,9 +6840,8 @@ local function BuildMainUI()
       return
     end
     refs.sellPriceInput:ClearFocus()
-    if refs.sellQtyInput then refs.sellQtyInput:ClearFocus() end
-    local qty, bagTotal = H.GetSelectedSellQty(itemID)
-    if bagTotal <= 0 or qty <= 0 then
+    local qty = (GetItemCountSafe and GetItemCountSafe(itemID, false)) or 0
+    if qty <= 0 then
       H.SetActionMsg("В сумках нет этого товара!", 1.0, 0.4, 0.4)
       return
     end
