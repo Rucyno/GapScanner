@@ -81,14 +81,19 @@ local deState = {
   gearMode = "all",       -- "all" | "weapon" | "armor"
   minProfitSilver = 5,
   maxBuyGold = 5,
+  minReqLevel = 35,       -- пропускаем тысячи копеечных шмоток 1-34 ур. -> сразу в сочный диапазон пыли/субстанций/осколков!
   showNearMiss = true,    -- показывать близкие (до -20s), чтобы всегда видеть живую работу сканера!
   sortKey = "profit",     -- "profit" | "ev" | "price" | "ilvl" | "name"
   sortDesc = true,
   -- Состояние скана
   scanning = false,
   scanPages = 0,
-  maxPages = 10,
-  scanTimer = nil,
+  maxPages = 6,
+  scanToken = 0,
+  pendingBrowseQuery = nil,
+  pendingMorePages = false,
+  retryCount = 0,
+  scanWatchdog = nil,
   autoRunning = false,
   autoTicker = nil,
   refreshingMats = false,
@@ -917,12 +922,73 @@ end
 
 -- ==================== СЕТЕВЫЕ ЗАПРОСЫ К C_AuctionHouse ====================
 
+function H.CancelWatchdog()
+  if deState.scanWatchdog and deState.scanWatchdog.Cancel then
+    pcall(deState.scanWatchdog.Cancel, deState.scanWatchdog)
+  end
+  deState.scanWatchdog = nil
+end
+
+function H.ArmWatchdog(sec)
+  H.CancelWatchdog()
+  local tok = deState.scanToken
+  if C_Timer and C_Timer.NewTimer then
+    deState.scanWatchdog = C_Timer.NewTimer(sec or 5.0, function()
+      deState.scanWatchdog = nil
+      if not deState.scanning or deState.scanToken ~= tok then return end
+      -- Если ответ не пришёл за 5с — аккуратно завершаем с тем, что уже собрали (никогда не висим вечно!)
+      H.FinishGearScan(true)
+    end)
+  end
+end
+
+function H.IsAHThrottleReady()
+  if C_AuctionHouse and C_AuctionHouse.IsThrottledMessageSystemReady then
+    local ok, ready = pcall(C_AuctionHouse.IsThrottledMessageSystemReady)
+    if ok then return ready and true or false end
+  end
+  return true
+end
+
+function H.FlushThrottledAction()
+  if not deState.scanning then return end
+  if not (deState.host and deState.host.isAHOpen and deState.host.isAHOpen()) then
+    H.StopScan(true)
+    return
+  end
+  if not H.IsAHThrottleReady() then return end
+
+  if deState.pendingBrowseQuery then
+    local q = deState.pendingBrowseQuery
+    deState.pendingBrowseQuery = nil
+    local ok, err = pcall(C_AuctionHouse.SendBrowseQuery, q)
+    if not ok then
+      H.StopScan(true)
+      H.SetStatus("Не удалось запустить поиск шмота: " .. tostring(err), 1.0, 0.45, 0.45)
+      return
+    end
+    H.ArmWatchdog(5.5)
+  elseif deState.pendingMorePages then
+    deState.pendingMorePages = false
+    if C_AuctionHouse and C_AuctionHouse.RequestMoreBrowseResults then
+      local ok = pcall(C_AuctionHouse.RequestMoreBrowseResults)
+      if not ok then
+        H.FinishGearScan()
+        return
+      end
+      H.ArmWatchdog(5.0)
+    else
+      H.FinishGearScan()
+    end
+  end
+end
+
 function H.StopScan(silent)
   deState.scanning = false
-  if deState.scanTimer then
-    deState.scanTimer:Cancel()
-    deState.scanTimer = nil
-  end
+  deState.pendingBrowseQuery = nil
+  deState.pendingMorePages = false
+  deState.scanToken = (deState.scanToken or 0) + 1
+  H.CancelWatchdog()
   if deRefs.scanBtn then
     deRefs.scanBtn:SetText("Сканировать шмот")
     deRefs.scanBtn:SetBackdropColor(0.42, 0.16, 0.56, 1.0)
@@ -979,9 +1045,17 @@ function H.StartGearScan(fromAuto)
     local mb = tonumber(deRefs.maxBuyInput:GetText())
     if mb and mb >= 0 then deState.maxBuyGold = mb end
   end
+  if deRefs.minLvlInput then
+    local ml = tonumber(deRefs.minLvlInput:GetText())
+    if ml and ml >= 0 then deState.minReqLevel = math.floor(ml) end
+  end
 
   deState.scanning = true
   deState.scanPages = 0
+  deState.retryCount = 0
+  deState.scanToken = (deState.scanToken or 0) + 1
+  deState.pendingBrowseQuery = nil
+  deState.pendingMorePages = false
   deState.rawBrowse = {}
   deState.pendingItemInfo = {}
 
@@ -990,13 +1064,16 @@ function H.StartGearScan(fromAuto)
     deRefs.scanBtn:SetBackdropColor(0.62, 0.16, 0.18, 1.0)
   end
 
+  -- ТОЧНЫЕ константы Blizzard ModernAH: UncommonQuality и RareQuality!
   local filters = {}
   if Enum and Enum.AuctionHouseFilter then
-    if (deState.qualityMode == "all" or deState.qualityMode == "green") and Enum.AuctionHouseFilter.UncommonOnly then
-      table.insert(filters, Enum.AuctionHouseFilter.UncommonOnly)
+    local fGreen = Enum.AuctionHouseFilter.UncommonQuality or Enum.AuctionHouseFilter.UncommonOnly
+    local fBlue  = Enum.AuctionHouseFilter.RareQuality or Enum.AuctionHouseFilter.RareOnly
+    if (deState.qualityMode == "all" or deState.qualityMode == "green") and fGreen then
+      table.insert(filters, fGreen)
     end
-    if (deState.qualityMode == "all" or deState.qualityMode == "blue") and Enum.AuctionHouseFilter.RareOnly then
-      table.insert(filters, Enum.AuctionHouseFilter.RareOnly)
+    if (deState.qualityMode == "all" or deState.qualityMode == "blue") and fBlue then
+      table.insert(filters, fBlue)
     end
   end
 
@@ -1010,28 +1087,25 @@ function H.StartGearScan(fromAuto)
     table.insert(classFilters, { classID = clsArmor })
   end
 
+  local minLvl = (deState.minReqLevel and deState.minReqLevel > 0) and deState.minReqLevel or nil
   local priceOrder = (Enum and Enum.AuctionHouseSortOrder and Enum.AuctionHouseSortOrder.Price) or 0
   local query = {
     searchString = "",
-    minLevel = 0,
-    maxLevel = 0,
+    minLevel = minLvl,
+    maxLevel = nil,
     filters = filters,
     itemClassFilters = classFilters,
     sorts = { { sortOrder = priceOrder, reverseSort = false } },
   }
 
-  local ok, err = pcall(C_AuctionHouse.SendBrowseQuery, query)
-  if not ok then
-    H.StopScan(true)
-    H.SetStatus("Не удалось запустить поиск шмота: " .. tostring(err), 1.0, 0.45, 0.45)
-    return
-  end
-
+  deState.pendingBrowseQuery = query
   H.SetStatus(fromAuto and "Авто-проверка зелёнки и синьки..." or "Сканирую самую дешёвую зелёнку и синьку на аукционе...", 0.35, 0.85, 1.0)
   H.RefreshTable()
+  H.ArmWatchdog(6.0)
+  H.FlushThrottledAction()
 end
 
-function H.FinishGearScan()
+function H.FinishGearScan(timedOut)
   local wasAuto = deState.autoRunning
   H.StopScan(true)
   H.RebuildFilteredList()
@@ -1043,9 +1117,11 @@ function H.FinishGearScan()
       pcall(PlaySound, (SOUNDKIT and SOUNDKIT.AUCTION_WINDOW_OPEN) or 5274, "Master")
     end
     H.SetStatus(string.format("НАЙДЕНО %d выгодных шмоток под распыл (проверено %d)! Кликай и забирай!", deState.totalProfitable, deState.totalChecked), 0.25, 0.95, 0.55)
+  elseif timedOut and deState.totalChecked == 0 then
+    H.SetStatus("Сервер аукциона не ответил вовремя (троттлинг) — нажми «Сканировать шмот» ещё раз!", 1.0, 0.72, 0.35)
   else
     local tail = wasAuto and " Авто-снайпер продолжает караулить каждые 20с." or " Попробуй «Авто 20с» или проверь позже."
-    H.SetStatus(string.format("Проверено %d шмоток — в плюсе сейчас 0.%s", deState.totalChecked, tail), 0.85, 0.88, 0.95)
+    H.SetStatus(string.format("Готово! Проверено %d шмоток (стр. %d) — в плюсе сейчас 0.%s", deState.totalChecked, deState.scanPages, tail), 0.85, 0.88, 0.95)
   end
 end
 
@@ -1057,20 +1133,15 @@ function H.RequestNextBrowsePage()
   end
   local hasFull = C_AuctionHouse.HasFullBrowseResults and C_AuctionHouse.HasFullBrowseResults()
   if hasFull or deState.scanPages >= deState.maxPages then
-    H.FinishGearScan()
+    H.FinishGearScan(false)
     return
   end
   if C_AuctionHouse.RequestMoreBrowseResults then
-    deState.scanTimer = C_Timer.After(0.32, function()
-      deState.scanTimer = nil
-      if not deState.scanning then return end
-      local ok = pcall(C_AuctionHouse.RequestMoreBrowseResults)
-      if not ok then
-        H.FinishGearScan()
-      end
-    end)
+    deState.pendingMorePages = true
+    H.ArmWatchdog(5.5)
+    H.FlushThrottledAction()
   else
-    H.FinishGearScan()
+    H.FinishGearScan(false)
   end
 end
 
@@ -1088,8 +1159,8 @@ function H.QuerySelectedItemAuctions()
   deState.selectedAuctionIdx = 1
   H.RefreshRightPanel()
 
-  local priceOrder = (Enum and Enum.AuctionHouseSortOrder and Enum.AuctionHouseSortOrder.Price) or 0
-  local ok, err = pcall(C_AuctionHouse.SendSearchQuery, rec.itemKey, { { sortOrder = priceOrder, reverseSort = false } }, false)
+  local buyoutOrder = (Enum and Enum.AuctionHouseSortOrder and (Enum.AuctionHouseSortOrder.Buyout or Enum.AuctionHouseSortOrder.Price)) or 4
+  local ok, err = pcall(C_AuctionHouse.SendSearchQuery, rec.itemKey, { { sortOrder = buyoutOrder, reverseSort = false } }, false)
   if not ok then
     deState.waitingItemSearch = false
     H.SetActionMsg("Ошибка загрузки лотов: " .. tostring(err), 1.0, 0.45, 0.45)
@@ -1215,13 +1286,37 @@ end
 local eventFrame = CreateFrame("Frame")
 eventFrame:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
 eventFrame:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED")
+eventFrame:RegisterEvent("AUCTION_HOUSE_BROWSE_FAILURE")
+eventFrame:RegisterEvent("AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
+eventFrame:RegisterEvent("AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED")
 eventFrame:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
 eventFrame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
 eventFrame:RegisterEvent("AUCTION_HOUSE_PURCHASE_COMPLETED")
 
 eventFrame:SetScript("OnEvent", function(_, event, arg1)
-  if event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
+  if event == "AUCTION_HOUSE_THROTTLED_SYSTEM_READY" then
+    if deState.scanning and (deState.pendingBrowseQuery or deState.pendingMorePages) then
+      H.FlushThrottledAction()
+    end
+
+  elseif event == "AUCTION_HOUSE_BROWSE_FAILURE" or event == "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED" then
     if not deState.scanning then return end
+    if deState.retryCount < 1 then
+      deState.retryCount = deState.retryCount + 1
+      deState.pendingMorePages = (deState.scanPages > 0)
+      H.SetStatus("Аукцион попросил паузу — повторяю запрос...", 1.0, 0.82, 0.35)
+      if C_Timer and C_Timer.After then
+        C_Timer.After(0.9, function()
+          if deState.scanning then H.FlushThrottledAction() end
+        end)
+      end
+    else
+      H.FinishGearScan(true)
+    end
+
+  elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
+    if not deState.scanning then return end
+    H.CancelWatchdog()
     local resList
     if event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" and type(arg1) == "table" then
       resList = arg1
@@ -1237,9 +1332,9 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
     H.RefreshTable()
     H.SetStatus(string.format("Скан стр. %d/%d • проверено %d шмоток • в плюсе: %d...", deState.scanPages, deState.maxPages, deState.totalChecked, deState.totalProfitable), 0.35, 0.85, 1.0)
 
-    -- Так как сортировка по цене (от дешёвых к дорогим), как только цена превысила наш потолок — можно сразу завершать!
-    if maxBuyCopper > 0 and maxSeen > maxBuyCopper then
-      H.FinishGearScan()
+    -- Так как сортировка по цене (от дешёвых к дорогим), как только цена превысила наш потолок или пришла пустая страница — завершаем!
+    if (not resList or #resList == 0) or (maxBuyCopper > 0 and maxSeen > maxBuyCopper) then
+      H.FinishGearScan(false)
     else
       H.RequestNextBrowsePage()
     end
@@ -1389,9 +1484,23 @@ function DE.Build(panel, host)
   mbUnit:SetPoint("LEFT", deRefs.maxBuyInput, "RIGHT", 2, 0)
   mbUnit:SetText("g")
 
+  local mlLbl = topBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  mlLbl:SetPoint("LEFT", mbUnit, "RIGHT", 7, 0)
+  mlLbl:SetText("Ур>=")
+
+  deRefs.minLvlInput = mkInput(topBar, 26, 22, tostring(deState.minReqLevel))
+  deRefs.minLvlInput:SetPoint("LEFT", mlLbl, "RIGHT", 3, 0)
+  deRefs.minLvlInput:SetScript("OnEnterPressed", function(self)
+    self:ClearFocus()
+    local v = tonumber(self:GetText())
+    if v and v >= 0 then
+      deState.minReqLevel = math.floor(v)
+    end
+  end)
+
   local nearCb = CreateFrame("CheckButton", nil, topBar, "UICheckButtonTemplate")
   nearCb:SetSize(22, 22)
-  nearCb:SetPoint("LEFT", mbUnit, "RIGHT", 8, 0)
+  nearCb:SetPoint("LEFT", deRefs.minLvlInput, "RIGHT", 6, 0)
   nearCb:SetChecked(deState.showNearMiss)
   local nearLbl = nearCb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   nearLbl:SetPoint("LEFT", nearCb, "RIGHT", 1, 0)
