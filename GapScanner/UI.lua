@@ -1653,80 +1653,6 @@ function H.SortDealsTable()
 end
 
 -- Пересчёт и пересортировка таблицы сделок из уже просканированных данных (МГНОВЕННО)
--- Поиск выгодных скидок [НИЗ]: товары, просевшие >= 15% ниже своей обычной цены рынка
--- (для покупки дёшево поздно вечером / днём под продажу в вечерний прайм!)
-function H.BuildDiscountDeal(itemID, item, levels, cfg)
-  if not item or not levels or #levels == 0 then return nil end
-  local lv1 = levels[1]
-  if not lv1 or lv1.isOwner or (lv1.price or 0) <= 0 then return nil end
-  local isFlat = H.IsFlatOneCopperItem(itemID)
-  local rate = tonumber(item.rate) or 0
-  if (not isFlat) and rate > 0 and rate < 40 then return nil end
-
-  local fair, fSrc, overPct = H.EvalHighsRisk(itemID, item, lv1.price)
-  if not fair or fair < 500 or not overPct or overPct > -15 then
-    return nil
-  end
-  -- Консервативная целевая продажа: 96% от средней цены (чтобы точно ушло, не жадничая)
-  local targetSell = math.floor(fair * 0.96 + 0.5)
-  local netSellUnit = math.floor(targetSell * 0.95)
-  local minProf = (cfg and cfg.minProfitCopper) or 300
-  if (netSellUnit - lv1.price) < minProf then
-    return nil
-  end
-
-  local maxCost = (cfg and cfg.maxBudgetCopper and cfg.maxBudgetCopper > 0) and cfg.maxBudgetCopper or 40000
-  local maxQty = math.min(15, (cfg and cfg.maxBuyQty and cfg.maxBuyQty > 0) and cfg.maxBuyQty or 15)
-  if cfg and cfg.autoLimit and (item.spd or 0) > 0 then
-    local cap8h = math.max(1, math.floor((item.spd or 0) / 3.0))
-    if cap8h < maxQty then maxQty = cap8h end
-  end
-
-  local maxLevelPrice = math.floor(fair * 0.88 + 0.5)
-  local buyQty, totalCost, lastIdx = 0, 0, 0
-  for idx, lv in ipairs(levels) do
-    if lv.isOwner then break end
-    if (lv.price or 0) > maxLevelPrice then break end
-    local take = math.min(lv.qty or 0, maxQty - buyQty)
-    if take > 0 and lv.price > 0 then
-      local aff = math.floor((maxCost - totalCost) / lv.price)
-      if aff < take then take = aff end
-    end
-    if take <= 0 then break end
-    buyQty = buyQty + take
-    totalCost = totalCost + take * lv.price
-    lastIdx = idx
-    if buyQty >= maxQty or totalCost >= maxCost then break end
-  end
-  if buyQty <= 0 then return nil end
-
-  local totalNet = math.floor(targetSell * buyQty * 0.95)
-  local totalProfit = totalNet - totalCost
-  local profitPerUnit = math.floor(totalProfit / buyQty)
-  if profitPerUnit < minProf or totalProfit <= 0 then
-    return nil
-  end
-
-  return {
-    item = item,
-    firstPrice = lv1.price,
-    sellPrice = targetSell,
-    buyQty = buyQty,
-    totalCost = totalCost,
-    profitPerUnit = profitPerUnit,
-    totalProfit = totalProfit,
-    targetIdx = lastIdx + 1,
-    levels = levels,
-    isDiscountDeal = true,
-    isLow = true,
-    isHigh = false,
-    isWarm = false,
-    fairPrice = fair,
-    fairSrc = fSrc,
-    overPct = overPct,
-  }
-end
-
 function H.RebuildDealsAndRefresh()
   local cfg = H.GetCurrentConfig()
   local onlyHot = state.db.onlyHot and true or false
@@ -2024,10 +1950,7 @@ function H.RebuildDealsAndRefresh()
       if lvls and #lvls >= 2 then
         liveDeal, rej = NS.Analyzer.AnalyzeOrderBook(lvls, H.BuildItemAnalyzeConfig(it, cfg, false))
       end
-      if (not liveDeal) and lvls and #lvls >= 1 and state.db and state.db.showDiscounts ~= false then
-        liveDeal = H.BuildDiscountDeal(iid, it, lvls, cfg)
-      end
-      if rej and not liveDeal then
+      if rej then
         state.rejectedGaps[iid] = rej
       else
         state.rejectedGaps[iid] = nil
@@ -2050,10 +1973,7 @@ function H.RebuildDealsAndRefresh()
         profitPerUnit = (liveDeal and liveDeal.totalProfit) or 0, -- колонка «+Итого»
         totalProfit = (liveDeal and liveDeal.totalProfit) or 0,
         liveDeal = liveDeal,
-        isDiscountDeal = liveDeal and liveDeal.isDiscountDeal or false,
-        isLow = liveDeal and liveDeal.isLow or false,
-        overPct = liveDeal and liveDeal.overPct or nil,
-        rejectReason = (not liveDeal) and rej and rej.reason or nil,
+        rejectReason = rej and rej.reason or nil,
         steps = liveDeal and liveDeal.steps or nil,
         hasLiveLevels = (lvls and #lvls > 0) and true or false,
         isSniperRow = true,
@@ -2168,9 +2088,7 @@ function H.RebuildDealsAndRefresh()
     end
   else
     local noHighs = (state.db.noHighs ~= false)
-    local showDiscounts = (state.db.showDiscounts ~= false)
     local skippedHighs = 0
-    local discountCount = 0
     state.rejectedGaps = state.rejectedGaps or {}
     wipe(state.rejectedGaps)
     local verifiedOnly = (state.gapsChipMode == "verified")
@@ -2200,17 +2118,10 @@ function H.RebuildDealsAndRefresh()
             deal.item = entry.item
             table.insert(state.deals, deal)
           end
-        elseif showDiscounts then
-          local discDeal = H.BuildDiscountDeal(itemID, entry.item, entry.levels, cfg)
-          if discDeal then
-            discountCount = discountCount + 1
-            table.insert(state.deals, discDeal)
-          end
         end
       end
     end
     state.lastSkippedHighs = skippedHighs
-    state.lastDiscountCount = discountCount
     if refs.noHighsLbl then
       if noHighs and skippedHighs > 0 then
         refs.noHighsLbl:SetText(string.format("|cff34d399Без хаёв|r |cff94a3b8(-%d)|r", skippedHighs))
@@ -2218,15 +2129,6 @@ function H.RebuildDealsAndRefresh()
         refs.noHighsLbl:SetText("|cff34d399Без хаёв|r")
       else
         refs.noHighsLbl:SetText("|cff94a3b8Без хаёв|r")
-      end
-    end
-    if refs.discountsLbl then
-      if showDiscounts and discountCount > 0 then
-        refs.discountsLbl:SetText(string.format("|cff34d399Скидки [НИЗ]|r |cff94a3b8(+%d)|r", discountCount))
-      elseif showDiscounts then
-        refs.discountsLbl:SetText("|cff34d399Скидки [НИЗ]|r")
-      else
-        refs.discountsLbl:SetText("|cff94a3b8Скидки [НИЗ]|r")
       end
     end
   end
@@ -3155,9 +3057,7 @@ function UI.RefreshDealList()
           row.nameText:SetText(tag .. tailTag .. (isWatch and "|cffffd100[*]|r " or "") .. (deal.item.name or ""))
         else
           local priceBadge = ""
-          if deal.isDiscountDeal then
-            priceBadge = string.format("|cff34d399[СКИДКА %.0f%%]|r ", deal.overPct or -15)
-          elseif deal.isLow then
+          if deal.isLow then
             priceBadge = "|cff34d399[НИЗ]|r "
           elseif deal.isHigh then
             priceBadge = "|cffff7849[ПИК!]|r "
@@ -4156,9 +4056,6 @@ function UI.RefreshRightPanel()
   end
 
   local deal = NS.Analyzer.AnalyzeOrderBook(entry.levels, H.BuildItemAnalyzeConfig(entry.item, nil, inBag))
-  if (not inBag) and (not deal) and state.db and state.db.showDiscounts ~= false then
-    deal = H.BuildDiscountDeal(itemID, entry.item, entry.levels, H.GetCurrentConfig())
-  end
   local levels = entry.levels or {}
 
   local icon = GetItemIconSafe and GetItemIconSafe(itemID)
@@ -5804,35 +5701,6 @@ local function BuildMainUI()
     GameTooltip:Show()
   end)
   noHighsCb:SetScript("OnLeave", function() GameTooltip:Hide() end)
-
-  -- Галочка «Скидки [НИЗ]»: показывает товары, просевшие >= 15% ниже обычной цены рынка (под продажу в пик!)
-  local discountsCb = CreateFrame("CheckButton", nil, buyFilterBar, "UICheckButtonTemplate")
-  refs.discountsCb = discountsCb
-  discountsCb:SetSize(22, 22)
-  discountsCb:SetPoint("LEFT", noHighsLbl, "RIGHT", 10, 0)
-  discountsCb:SetChecked(state.db.showDiscounts ~= false)
-  local discountsLbl = discountsCb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  refs.discountsLbl = discountsLbl
-  discountsLbl:SetPoint("LEFT", discountsCb, "RIGHT", 2, 0)
-  discountsLbl:SetText(state.db.showDiscounts ~= false and "|cff34d399Скидки [НИЗ]|r" or "|cff94a3b8Скидки [НИЗ]|r")
-  discountsCb:SetScript("OnClick", function(self)
-    state.db.showDiscounts = self:GetChecked() and true or false
-    H.RebuildDealsAndRefresh()
-    if state.db.showDiscounts then
-      H.SetStatus(string.format("Поиск скидок [НИЗ] ВКЛ: найдено %d товаров со скидкой >= 15%% ниже обычной цены!", state.lastDiscountCount or 0), 0.25, 0.95, 0.55)
-    else
-      H.SetStatus("Поиск скидок [НИЗ] выключен — показываю только мгновенные дырки стакана.", 0.85, 0.85, 0.9)
-    end
-  end)
-  discountsCb:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:AddLine("Искать скидки [НИЗ] (просадки >= 15% от средней цены)", 0.25, 0.95, 0.55)
-    GameTooltip:AddLine("Помимо мгновенных дырок показывает ходовые товары,", 0.9, 0.9, 0.9)
-    GameTooltip:AddLine("которые прямо сейчас стоят на 15–30% дешевле своей обычной цены.", 0.85, 0.92, 1.0)
-    GameTooltip:AddLine("Идеально для закупки поздно вечером / днём под продажу в вечерний прайм!", 1.0, 0.85, 0.30)
-    GameTooltip:Show()
-  end)
-  discountsCb:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   refs.scanBtn = H.CreateFlatButton(buyFilterBar, 114, 26, "Сканировать", 0.0, 0.50, 0.62)
   refs.scanBtn:SetPoint("TOPRIGHT", buyFilterBar, "TOPRIGHT", -10, -2)
