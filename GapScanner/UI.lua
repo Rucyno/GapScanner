@@ -5479,10 +5479,10 @@ local function BuildMainUI()
       return
     end
     if CountWatchlist() == 0 then
-      H.SetStatus("Добавь товары в вотчлист (звёздочка или «ТОП-20 База»), затем запускай!", 1.0, 0.78, 0.30)
+      H.SetStatus("Добавь товары в вотчлист (звёздочка или «Живой ТОП-25»), затем запускай!", 1.0, 0.78, 0.30)
       return
     end
-    local sec = tonumber(refs.sniperSecInput and refs.sniperSecInput:GetText()) or state.db.scalpIntervalSec or state.db.sniperInterval or 15
+    local sec = tonumber(state.db.scalpIntervalSec) or tonumber(state.db.sniperInterval) or 15
     sec = math.max(5, math.min(60, math.floor(sec)))
     state.db.scalpIntervalSec = sec
     state.db.sniperInterval = sec
@@ -5498,33 +5498,14 @@ local function BuildMainUI()
     end
   end
 
+  -- Дублирующую кнопку «Снайпер» в «Скупке» скрываем (для этого есть отдельная вкладка «Скальп» справа!)
   refs.sniperSecInput = H.CreateInputBox(catBar, 28, 22, tostring(state.db.scalpIntervalSec or state.db.sniperInterval or 15))
   refs.sniperSecInput:SetPoint("RIGHT", btnVerifiedChip, "LEFT", -6, 0)
-  refs.sniperSecInput:SetScript("OnEnterPressed", function(self)
-    self:ClearFocus()
-    local v = tonumber(self:GetText())
-    if v then
-      local cl = math.max(5, math.min(60, math.floor(v)))
-      state.db.scalpIntervalSec = cl
-      state.db.sniperInterval = cl
-      self:SetText(tostring(cl))
-    end
-  end)
+  refs.sniperSecInput:Hide()
 
   refs.sniperBtn = H.CreateFlatButton(catBar, 90, 22, "Снайпер (0)", 0.38, 0.26, 0.08)
   refs.sniperBtn:SetPoint("RIGHT", refs.sniperSecInput, "LEFT", -3, 0)
-  refs.sniperBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-  refs.sniperBtn:SetScript("OnClick", function(_, btn)
-    if btn == "RightButton" then
-      if SwitchPage then SwitchPage("sniper") end
-      return
-    end
-    if state.sniperRunning then
-      StopSniper(false)
-    else
-      StartSniper()
-    end
-  end)
+  refs.sniperBtn:Hide()
   refs.startSniperFn = StartSniper
   refs.sniperBtn:SetScript("OnEnter", function(self)
     self:SetBackdropBorderColor(0.0, 0.9, 1.0, 1.0)
@@ -6632,24 +6613,30 @@ local function BuildMainUI()
     H.SetStatus(string.format("Из последнего скана добавлено +%d лучших лотов из разных групп (всего в Скальпинге: %d)!", added, tot), 0.25, 0.95, 0.55)
   end)
 
-  local btnGolden20 = H.CreateFlatButton(sniperTopBar, 92, 22, "ТОП-20 База", 0.48, 0.32, 0.06)
+  local btnGolden20 = H.CreateFlatButton(sniperTopBar, 102, 22, "Живой ТОП-25", 0.48, 0.32, 0.06)
   btnGolden20:SetPoint("RIGHT", btnSniperFromScan, "LEFT", -5, 0)
   btnGolden20:SetScript("OnClick", function()
-    if NS.Sniper and NS.Sniper.ApplyGoldenPreset then
+    local targetN = (state.db and tonumber(state.db.watchlistMax)) or 25
+    if NS.Sniper and NS.Sniper.BuildLiveTop25 then
+      local cnt = NS.Sniper.BuildLiveTop25(state.db, state.scannedData, H.IsFlatOneCopperItem, targetN)
+      UpdateSniperBtnVisual()
+      H.RebuildDealsAndRefresh()
+      H.SetStatus(string.format("Собран «Живой ТОП-%d» по твоим плюсам за 14д и свежему спросу сервера! Жми «Скан списка»!", cnt), 1.0, 0.85, 0.25)
+    elseif NS.Sniper and NS.Sniper.ApplyGoldenPreset then
       local cnt = NS.Sniper.ApplyGoldenPreset(state.db)
       UpdateSniperBtnVisual()
       H.RebuildDealsAndRefresh()
-      H.SetStatus(string.format("Собрана чистая «Золотая %d-ка» для спокойного скальпинга! Жми «Скан списка»!", cnt), 1.0, 0.85, 0.25)
+      H.SetStatus(string.format("Собран список из %d товаров! Жми «Скан списка»!", cnt), 1.0, 0.85, 0.25)
     end
   end)
   btnGolden20:SetScript("OnEnter", function(self)
     self:SetBackdropBorderColor(1.0, 0.85, 0.25, 1.0)
     GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:AddLine("Собрать проверенную «Золотую 20-ку»", 1.0, 0.85, 0.25)
-    GameTooltip:AddLine("Заменяет список на 20 самых быстрых и прибыльных товаров:", 0.9, 0.9, 0.9)
-    GameTooltip:AddLine("• 8 лучших ящиков (деп 1c) + 2 запечатанных задания", 0.35, 0.95, 0.65)
-    GameTooltip:AddLine("• Аквамарин, Уранинит, Звездный рубин, Торий", 0.4, 0.85, 1.0)
-    GameTooltip:AddLine("• Зелье маны, Огненная вода, Хилпот, Слезы Артаса, Сансам, Ключ", 0.85, 0.85, 0.95)
+    GameTooltip:AddLine("Пересобрать «Живой ТОП-25» под текущий рынок", 1.0, 0.85, 0.25)
+    GameTooltip:AddLine("Автоматически отбирает 25 лучших товаров прямо сейчас:", 0.9, 0.9, 0.9)
+    GameTooltip:AddLine("• Поднимает наверх твои реальные плюсы за последние 14 дней", 0.35, 0.95, 0.65)
+    GameTooltip:AddLine("• Учитывает живой спрос сервера, лёгкий залог (1c) и свежие дырки", 0.4, 0.85, 1.0)
+    GameTooltip:AddLine("• Автоматически отсекает минусовые, зависающие и дорогие медленные", 1.0, 0.65, 0.40)
     GameTooltip:Show()
   end)
   btnGolden20:SetScript("OnLeave", function(self)

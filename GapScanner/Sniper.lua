@@ -576,6 +576,150 @@ Sniper.GOLDEN_ITEMS = {
   { id = 12803,  name = "Субстанция Жизни",                         cat = "enchant" },
 }
 
+-- Живой динамический ТОП-25: сам собирает 25 лучших товаров под ТЕКУЩИЙ рынок!
+-- Учитывает: (1) твои реальные плюсовые сделки за 14д (минусовые и стоп-лист отсекает!),
+-- (2) живой спрос сервера (spd, rate), (3) лёгкий залог 1c, (4) свежие дырки из скана,
+-- (5) диверсификацию (не больше 10 ящиков и не больше 5 из другой категории).
+function Sniper.BuildLiveTop25(db, scannedData, isFlatOneCopperFn, targetCount)
+  if not db then return 0, {} end
+  local cap = math.max(10, math.min(40, tonumber(targetCount) or tonumber(db.watchlistMax) or 25))
+  local nowT = time()
+  local since14d = nowT - 14 * 86400
+
+  -- 1. Личная статистика по ledger за последние 14 дней (что кормит, а что минусит)
+  local buyQ, buyTot, sellQ, sellNet, sellCnt, depLoss = {}, {}, {}, {}, {}, {}
+  for _, e in ipairs(db.ledger or {}) do
+    if type(e) == "table" and (tonumber(e.ts) or 0) >= since14d and e.id and e.id > 0 then
+      local id = e.id
+      local q = math.max(1, tonumber(e.qty) or 1)
+      if e.t == "buy" then
+        buyQ[id] = (buyQ[id] or 0) + q
+        buyTot[id] = (buyTot[id] or 0) + (tonumber(e.total) or ((tonumber(e.price) or 0) * q))
+      elseif e.t == "sell" or e.t == "sale" then
+        sellQ[id] = (sellQ[id] or 0) + q
+        sellNet[id] = (sellNet[id] or 0) + (tonumber(e.net) or tonumber(e.total) or ((tonumber(e.price) or 0) * q))
+        sellCnt[id] = (sellCnt[id] or 0) + 1
+      elseif e.t == "dep_loss" then
+        depLoss[id] = (depLoss[id] or 0) + (tonumber(e.dep) or 0)
+      end
+    end
+  end
+
+  local myPnl = {}
+  for id, sq in pairs(sellQ) do
+    local bq = buyQ[id] or 0
+    if bq > 0 and sq > 0 then
+      local matched = math.min(bq, sq)
+      local avgB = (buyTot[id] or 0) / bq
+      local avgS = (sellNet[id] or 0) / sq
+      myPnl[id] = math.floor((avgS - avgB) * matched - (depLoss[id] or 0) + 0.5)
+    end
+  end
+
+  -- 2. Оцениваем все товары каталога
+  local cands = {}
+  local seen = {}
+  if NS.Catalog and NS.Catalog.Categories then
+    for _, cat in ipairs(NS.Catalog.Categories) do
+      for _, it in ipairs(cat.items or {}) do
+        if it and it.id and it.id > 0 and not seen[it.id] then
+          seen[it.id] = true
+          local iid = it.id
+          local stopped = (NS.RiskGuard and NS.RiskGuard.IsStopped) and NS.RiskGuard.IsStopped(db, iid) or false
+          local pnl = myPnl[iid]
+          local ref = tonumber(it.ref) or 0
+          local spd = tonumber(it.spd) or 0
+          local rate = tonumber(it.rate) or 0
+          local isFlat = (isFlatOneCopperFn and isFlatOneCopperFn(iid)) or (cat.key == "crates")
+
+          -- Отсекаем стоп-лист, минусовые за 14д, копеечный мусор (<2.5s), дорогие медленные (>1g при rate<55) и тухлые
+          local badLoss = (pnl ~= nil and pnl < -1500)
+          local tooCheap = (ref > 0 and ref < 250)
+          local riskyExpensive = (ref > 10000 and rate < 55 and not isFlat)
+          local tooSlow = (not isFlat) and (rate > 0 and rate < 40 and spd < 120) and (not pnl or pnl <= 0)
+
+          if (not stopped) and (not badLoss) and (not tooCheap) and (not riskyExpensive) and (not tooSlow) then
+            local score = (rate * 2.5) + math.min(spd, 2000) * 0.08
+            if isFlat then
+              score = score + 95
+            end
+            if cat.key == "ore" or cat.key == "herbs" or cat.key == "consumables" or cat.key == "crates" then
+              score = score + 35
+            end
+            -- Бонус за личный профит за 14 дней
+            if pnl and pnl > 0 then
+              score = score + 110 + math.min(350, pnl / 150)
+              score = score + math.min(60, (sellCnt[iid] or 0) * 12)
+            end
+            -- Бонус, если прямо сейчас в последнем скане есть свежая дырка
+            if scannedData and scannedData[iid] and scannedData[iid].levels and #(scannedData[iid].levels) >= 2 then
+              local lv1 = scannedData[iid].levels[1]
+              local lv2 = scannedData[iid].levels[2]
+              if lv1 and lv2 and lv1.price > 0 and lv2.price > lv1.price then
+                local netStep = math.floor(lv2.price * 0.95) - lv1.price
+                if netStep >= 300 then
+                  score = score + 120 + math.min(120, netStep / 50)
+                end
+              end
+            end
+            table.insert(cands, {
+              id = iid,
+              name = it.name or ("Предмет #" .. tostring(iid)),
+              cat = cat.key or "other",
+              score = score,
+              pnl = pnl or 0,
+            })
+          end
+        end
+      end
+    end
+  end
+
+  table.sort(cands, function(a, b) return a.score > b.score end)
+
+  -- 3. Отбираем ровно cap (25) с диверсификацией по категориям
+  db.watchlist = {}
+  local catCounts = {}
+  local picked = {}
+  for _, c in ipairs(cands) do
+    if #picked >= cap then break end
+    local catMax = (c.cat == "crates") and 10 or 5
+    local cc = catCounts[c.cat] or 0
+    if cc < catMax then
+      catCounts[c.cat] = cc + 1
+      db.watchlist[c.id] = {
+        name = c.name,
+        cat = c.cat,
+        addedAt = nowT,
+        buys = 0,
+        source = "live_top",
+      }
+      table.insert(picked, c)
+    end
+  end
+  -- Если из-за лимитов категорий недобрали до cap — добираем следующими лучшими
+  if #picked < cap then
+    for _, c in ipairs(cands) do
+      if #picked >= cap then break end
+      if not db.watchlist[c.id] then
+        db.watchlist[c.id] = {
+          name = c.name,
+          cat = c.cat,
+          addedAt = nowT,
+          buys = 0,
+          source = "live_top",
+        }
+        table.insert(picked, c)
+      end
+    end
+  end
+  -- Резерв на случай пустого каталога
+  if #picked == 0 then
+    return Sniper.ApplyGoldenPreset(db), {}
+  end
+  return #picked, picked
+end
+
 -- Сбрасывает список «Скальпинга» в чистый список «Проверенные» (20)
 function Sniper.ApplyGoldenPreset(db)
   if not db then return 0 end
