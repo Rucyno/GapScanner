@@ -1,0 +1,22 @@
+## Interface: 120100, 120105, 16001, 50504, 38000, 20506, 11508, 11509
+## Title: |cff00e5ffGapScanner|r — Дырки стакана
+## Notes: Живой сканер разрывов стакана аукциона (с учётом 5% комиссии) для WoW Forever
+## Author: WOW FOREVER Helper
+## Version: 0.3.0
+## SavedVariables: GapScannerDB
+
+Catalog.lua
+Analyzer.lua
+Stats.lua
+Sniper.lua
+Scanner.lua
+Calculator.lua
+Charts.lua
+ActiveDeals.lua
+Match3.lua
+Professions.lua
+CratesData.lua
+Crates.lua
+MarketTrends.lua
+Trends.lua
+UI.lua
