@@ -784,6 +784,9 @@ function Trends.Refresh()
   tRefs.listChild:SetHeight(math.max(1, y + 6))
 
   H.RefreshRightPanel()
+  if tRefs.renderOwnSalesHoursFn then
+    tRefs.renderOwnSalesHoursFn()
+  end
 end
 
 -- ==================== СКАН КАТЕГОРИИ / 1 ТОВАРА ДЛЯ ПОПОЛНЕНИЯ ЗАМЕРОВ ====================
@@ -1057,9 +1060,116 @@ function Trends.Build(parent, hostCallbacks)
   chartEmpty:SetJustifyH("CENTER")
   tRefs.chartEmpty = chartEmpty
 
-  -- Карточка совета фармеру и крафтеру под графиком
+  -- Карточка «Когда лучше продавать (мои продажи, 14д)» с гистограммой и ТОП-3 часами зелёным (S5)
+  local sellHrBox = CreateFrame("Frame", nil, rightPane, "BackdropTemplate")
+  sellHrBox:SetPoint("TOPLEFT", chartArea, "BOTTOMLEFT", 0, -8)
+  sellHrBox:SetPoint("TOPRIGHT", chartArea, "BOTTOMRIGHT", 0, -8)
+  sellHrBox:SetHeight(110)
+  sellHrBox:SetBackdrop(BACKDROP_MAIN)
+  sellHrBox:SetBackdropColor(0.04, 0.08, 0.11, 0.94)
+  sellHrBox:SetBackdropBorderColor(0.14, 0.36, 0.44, 0.95)
+  tRefs.sellHrBox = sellHrBox
+
+  local sellHrHdr = sellHrBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  sellHrHdr:SetPoint("TOPLEFT", 8, -6)
+  sellHrHdr:SetText("|cff34d399Когда лучше продавать (мои продажи, 14д — ТОП-3 часа зелёным):|r")
+  tRefs.sellHrHdr = sellHrHdr
+
+  local openDemandBtn = H.CreateBtn(sellHrBox, 82, 18, "Спрос ->", 0.08, 0.36, 0.30)
+  openDemandBtn:SetPoint("TOPRIGHT", -6, -4)
+  openDemandBtn:SetScript("OnClick", function()
+    if tState.host and tState.host.openDemandTab then
+      tState.host.openDemandTab()
+    end
+  end)
+
+  tRefs.sellHrSummary = sellHrBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  tRefs.sellHrSummary:SetPoint("TOPLEFT", 8, -22)
+  tRefs.sellHrSummary:SetPoint("TOPRIGHT", -8, -22)
+  tRefs.sellHrSummary:SetJustifyH("LEFT")
+
+  tRefs.sellHrBars = {}
+  for h = 0, 23 do
+    local col = CreateFrame("Frame", nil, sellHrBox)
+    col:SetSize(14, 62)
+    col:EnableMouse(true)
+    local fill = col:CreateTexture(nil, "ARTWORK")
+    fill:SetPoint("BOTTOMLEFT", col, "BOTTOMLEFT", 1, 14)
+    fill:SetPoint("BOTTOMRIGHT", col, "BOTTOMRIGHT", -1, 14)
+    fill:SetHeight(2)
+    fill:SetColorTexture(0.20, 0.42, 0.58, 0.85)
+    col.fill = fill
+    local lbl = col:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    lbl:SetPoint("BOTTOM", col, "BOTTOM", 0, 1)
+    lbl:SetText((h % 3 == 0) and string.format("%02d", h) or "")
+    col.lbl = lbl
+    col.hourIdx = h
+    col:SetScript("OnEnter", function(self)
+      if not self._info then return end
+      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      GameTooltip:AddLine(string.format("Час %02d:00–%02d:59 (за 14 дней)", self.hourIdx, self.hourIdx), 0.2, 0.95, 0.55)
+      GameTooltip:AddLine(string.format("Продаж: %d (%d шт)", self._info.count or 0, self._info.qty or 0), 0.9, 0.9, 0.9)
+      GameTooltip:AddLine("Выручка: " .. NS.FormatMoneyPlain(self._info.revenue or 0), 1.0, 0.85, 0.25)
+      GameTooltip:Show()
+    end)
+    col:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    tRefs.sellHrBars[h] = col
+  end
+
+  local function RenderOwnSalesHours()
+    if not (tRefs.sellHrBox and NS.RiskGuard and NS.RiskGuard.ComputeFIFOState) then return end
+    local fs = NS.RiskGuard.ComputeFIFOState(GapScannerDB)
+    local byH = fs and fs.ownSalesByHour or {}
+    local maxRev, totalSales = 0, 0
+    local ranked = {}
+    for h = 0, 23 do
+      local b = byH[h] or { count = 0, qty = 0, revenue = 0 }
+      totalSales = totalSales + (b.count or 0)
+      if (b.revenue or 0) > maxRev then maxRev = b.revenue end
+      if (b.count or 0) > 0 then
+        table.insert(ranked, { h = h, rev = b.revenue or 0, cnt = b.count or 0 })
+      end
+    end
+    table.sort(ranked, function(a, b) return a.rev > b.rev end)
+    local top3 = {}
+    local topTxt = {}
+    for i = 1, math.min(3, #ranked) do
+      top3[ranked[i].h] = true
+      table.insert(topTxt, string.format("|cff34d399%02dч|r (%s)", ranked[i].h, NS.FormatMoneyPlain(ranked[i].rev)))
+    end
+    if tRefs.sellHrSummary then
+      if #topTxt > 0 then
+        tRefs.sellHrSummary:SetText("ТОП-3 часа продаж: " .. table.concat(topTxt, "  •  "))
+      else
+        tRefs.sellHrSummary:SetText("|cff94a3b8Пока нет своих продаж за 14д — статистика появится после первых писем с аука.|r")
+      end
+    end
+    local w = math.max(240, (tRefs.sellHrBox:GetWidth() or 380) - 16)
+    local step = w / 24
+    for h = 0, 23 do
+      local col = tRefs.sellHrBars[h]
+      local b = byH[h] or { count = 0, qty = 0, revenue = 0 }
+      col._info = b
+      col:ClearAllPoints()
+      col:SetPoint("BOTTOMLEFT", tRefs.sellHrBox, "BOTTOMLEFT", 8 + h * step, 4)
+      col:SetWidth(math.max(8, step - 1))
+      local ratio = (maxRev > 0) and ((b.revenue or 0) / maxRev) or 0
+      col.fill:SetHeight(math.max(2, math.floor(ratio * 46 + 0.5)))
+      if top3[h] then
+        col.fill:SetColorTexture(0.18, 0.85, 0.48, 0.95)
+      elseif (b.count or 0) > 0 then
+        col.fill:SetColorTexture(0.22, 0.48, 0.68, 0.85)
+      else
+        col.fill:SetColorTexture(0.16, 0.22, 0.30, 0.45)
+      end
+    end
+  end
+  tRefs.renderOwnSalesHoursFn = RenderOwnSalesHours
+  sellHrBox:SetScript("OnSizeChanged", RenderOwnSalesHours)
+
+  -- Карточка совета фармеру и крафтеру под гистограммой
   local advBox = CreateFrame("Frame", nil, rightPane, "BackdropTemplate")
-  advBox:SetPoint("TOPLEFT", chartArea, "BOTTOMLEFT", 0, -10)
+  advBox:SetPoint("TOPLEFT", sellHrBox, "BOTTOMLEFT", 0, -8)
   advBox:SetPoint("BOTTOMRIGHT", rightPane, "BOTTOMRIGHT", -10, 10)
   advBox:SetBackdrop(BACKDROP_MAIN)
   advBox:SetBackdropColor(0.05, 0.10, 0.10, 0.92)
@@ -1076,4 +1186,5 @@ function Trends.Build(parent, hostCallbacks)
   tRefs.adviceText:SetJustifyV("TOP")
 
   Trends.Refresh()
+  RenderOwnSalesHours()
 end
