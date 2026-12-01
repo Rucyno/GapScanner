@@ -134,7 +134,7 @@ function NS.Analyzer.AnalyzeOrderBook(levels, cfg)
     safeCap, effectiveMaxQty = NS.Analyzer.ComputeSafeQty(itemSpd, itemRate, maxBuyQty, itemInBag)
     if effectiveMaxQty <= 0 then
       -- Уже полный безопасный запас этого товара в сумке — не перезакупаем!
-      return nil, { code = "AUTOLIMIT", reason = "Авто-лимит: запас этого товара в сумке уже заполнен." }
+      return nil
     end
   end
 
