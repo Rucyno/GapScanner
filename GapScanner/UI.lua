@@ -2201,9 +2201,9 @@ function H.RecommendDuration2or8(itemID, qty, expectedProfit, itemMeta)
 end
 
 -- Пакетная отмена лотов в «Моих лотах» (1 клик = 1 реально подтверждённая отмена, с уважением к троттлингу WoW!)
--- kind == "repost" -> ТОЛЬКО перебитые со статусом «ПЕРЕСТАВИТЬ» (code == "REPOST")
+-- kind == "repost" -> перебитые НЕ в минус («ПЕРЕСТАВИТЬ» + «КУПИ ХВОСТ»)
 -- kind == "hold"   -> ТОЛЬКО перебитые со статусом «ЖДИ (в минус)» (code == "HOLD")
--- Зелёные «Жди продажу» (FIRST) и голубые «КУПИ ХВОСТ» (BUY_TAIL) НЕ трогаем!
+-- Зелёные «Жди продажу» (FIRST) НЕ трогаем вообще!
 function H.BuildActiveCancelQueues()
   local repostQ = {}
   local holdQ = {}
@@ -2221,10 +2221,10 @@ function H.BuildActiveCancelQueues()
     if row and row.isOwnedRow and row.lot and row.lot.status == 0 and row.analysis then
       local an = row.analysis
       local target = nil
-      if an.code == "REPOST" then
-        target = repostQ
-      elseif an.code == "HOLD" then
+      if an.code == "HOLD" then
         target = holdQ
+      elseif an.code == "REPOST" or an.code == "BUY_TAIL" then
+        target = repostQ
       end
       if target then
         local ids = row.lot.auctionIDs
@@ -2254,7 +2254,7 @@ function H.UpdateActiveBatchCancelButtons()
     refs.cancelUndercutBtn:SetBackdropColor(0.50, 0.34, 0.08, 1.0)
     refs.cancelUndercutBtn:SetEnabled(false)
   else
-    refs.cancelUndercutBtn:SetText(string.format("Снять «Переставить» (%d)", #rQ))
+    refs.cancelUndercutBtn:SetText(string.format("Снять «Перебили» (%d)", #rQ))
     refs.cancelUndercutBtn:SetEnabled(canAct and (not busy) and #rQ > 0)
     refs.cancelUndercutBtn:SetBackdropColor((#rQ > 0) and 0.48 or 0.16, (#rQ > 0) and 0.32 or 0.18, (#rQ > 0) and 0.08 or 0.22, 1.0)
   end
@@ -2288,7 +2288,7 @@ function H.CancelNextInActiveQueue(kind)
   end
   local rQ, hQ = H.BuildActiveCancelQueues()
   local q = (kind == "hold") and hQ or rQ
-  local tag = (kind == "hold") and "«ЖДИ в минус»" or "«Переставить»"
+  local tag = (kind == "hold") and "«ЖДИ в минус»" or "«Перебили»"
   if #q == 0 then
     H.SetStatus("В группе " .. tag .. " лотов нет (сначала нажми «Проверить перебития»).", 0.9, 0.78, 0.35)
     H.UpdateActiveBatchCancelButtons()
@@ -6491,7 +6491,7 @@ local function BuildMainUI()
     )
   end)
 
-  refs.cancelUndercutBtn = H.CreateFlatButton(activeTopBar, 174, 26, "Снять «Переставить» (0)", 0.16, 0.18, 0.22)
+  refs.cancelUndercutBtn = H.CreateFlatButton(activeTopBar, 170, 26, "Снять «Перебили» (0)", 0.16, 0.18, 0.22)
   refs.cancelUndercutBtn:SetPoint("LEFT", refs.checkUndercutBtn, "RIGHT", 8, 0)
   refs.cancelUndercutBtn:Disable()
   refs.cancelUndercutBtn:SetScript("OnClick", function()
@@ -6500,11 +6500,11 @@ local function BuildMainUI()
   refs.cancelUndercutBtn:SetScript("OnEnter", function(self)
     if self:IsEnabled() then self:SetBackdropBorderColor(1.0, 0.78, 0.30, 1.0) end
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:AddLine("Снять только жёлтые «ПЕРЕСТАВИТЬ» (1 клик = 1 лот)", 1.0, 0.82, 0.35)
-    GameTooltip:AddLine("Зелёные «Жди продажу» НЕ трогает!", 0.35, 0.95, 0.55)
+    GameTooltip:AddLine("Снять все «Перебили» — ПЕРЕСТАВИТЬ и КУПИ ХВОСТ (1 клик = 1 лот)", 1.0, 0.82, 0.35)
+    GameTooltip:AddLine("Зелёные «Жди продажу» и красные «ЖДИ в минус» НЕ трогает!", 0.35, 0.95, 0.55)
     local rQ = H.BuildActiveCancelQueues()
     if #rQ == 0 then
-      GameTooltip:AddLine("Лотов «ПЕРЕСТАВИТЬ» нет (нажми «Проверить перебития»).", 0.85, 0.85, 0.9)
+      GameTooltip:AddLine("Таких перебитых лотов нет (нажми «Проверить перебития»).", 0.85, 0.85, 0.9)
     else
       GameTooltip:AddLine("В очереди на снятие:", 0.85, 0.9, 1.0)
       for i = 1, math.min(5, #rQ) do
