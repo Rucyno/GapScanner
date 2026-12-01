@@ -725,8 +725,15 @@ function H.RefreshOwnedAuctionsCache()
   wipe(ownedAuctionsCache)
   wipe(state.ownedLots)
   local SOLD_STATUS = (Enum and Enum.AuctionStatus and Enum.AuctionStatus.Sold) or 1
+  local nowCancelChk = time()
+  state.confirmedCanceledIds = state.confirmedCanceledIds or {}
+  for caid, cts in pairs(state.confirmedCanceledIds) do
+    if (nowCancelChk - (cts or 0)) > 4 then
+      state.confirmedCanceledIds[caid] = nil
+    end
+  end
   for _, info in ipairs(rawList) do
-    if info and info.auctionID and info.itemKey and info.itemKey.itemID then
+    if info and info.auctionID and info.itemKey and info.itemKey.itemID and not state.confirmedCanceledIds[info.auctionID] then
       local iid = info.itemKey.itemID
       local qty = math.max(1, info.quantity or 1)
       local rawAmt = info.buyoutAmount or info.bidAmount or 0
@@ -2193,17 +2200,17 @@ function H.RecommendDuration2or8(itemID, qty, expectedProfit, itemMeta)
   return 2, dep8, "спокойный"
 end
 
--- Пакетная отмена лотов в «Моих лотах» (1 клик = 1 следующий лот, 100% легально для WoW API!)
+-- Пакетная отмена лотов в «Моих лотах» (1 клик = 1 реально подтверждённая отмена, с уважением к троттлингу WoW!)
 -- kind == "undercut" -> все перебитые (levelsAhead > 0: ПЕРЕСТАВИТЬ / КУПИ ХВОСТ / ЖДИ в минус)
 -- kind == "wait"     -> все неперебитые «Жди продажу» (code == "FIRST", в таблице «Жди ...»)
 function H.BuildActiveCancelQueues()
   local undercutQ = {}
   local waitQ = {}
   local nowT = time()
-  state.batchCancelledIds = state.batchCancelledIds or {}
-  for aid, ts in pairs(state.batchCancelledIds) do
-    if (nowT - (ts or 0)) > 6 then
-      state.batchCancelledIds[aid] = nil
+  state.confirmedCanceledIds = state.confirmedCanceledIds or {}
+  for aid, ts in pairs(state.confirmedCanceledIds) do
+    if (nowT - (ts or 0)) > 4 then
+      state.confirmedCanceledIds[aid] = nil
     end
   end
   if state.viewMode ~= "active" then
@@ -2222,12 +2229,12 @@ function H.BuildActiveCancelQueues()
         local ids = row.lot.auctionIDs
         if ids and #ids > 0 then
           for _, aid in ipairs(ids) do
-            if aid and not state.batchCancelledIds[aid] then
-              table.insert(target, { auctionID = aid, name = row.lot.name or "?", price = row.lot.price or 0 })
+            if aid and not state.confirmedCanceledIds[aid] then
+              table.insert(target, { auctionID = aid, name = row.lot.name or "?", price = row.lot.price or 0, qty = row.lot.qty or 1 })
             end
           end
-        elseif row.lot.auctionID and not state.batchCancelledIds[row.lot.auctionID] then
-          table.insert(target, { auctionID = row.lot.auctionID, name = row.lot.name or "?", price = row.lot.price or 0 })
+        elseif row.lot.auctionID and not state.confirmedCanceledIds[row.lot.auctionID] then
+          table.insert(target, { auctionID = row.lot.auctionID, name = row.lot.name or "?", price = row.lot.price or 0, qty = row.lot.qty or 1 })
         end
       end
     end
@@ -2239,14 +2246,27 @@ function H.UpdateActiveBatchCancelButtons()
   if not (refs.cancelUndercutBtn and refs.cancelWaitBtn) then return end
   local uQ, wQ = H.BuildActiveCancelQueues()
   local canAct = state.isAHOpen and true or false
+  local busy = (state.pendingCancelAid ~= nil)
 
-  refs.cancelUndercutBtn:SetText(string.format("Снять «Перебили» (%d)", #uQ))
-  refs.cancelUndercutBtn:SetEnabled(canAct and #uQ > 0)
-  refs.cancelUndercutBtn:SetBackdropColor((#uQ > 0) and 0.56 or 0.16, (#uQ > 0) and 0.14 or 0.18, (#uQ > 0) and 0.14 or 0.22, 1.0)
+  if busy and state.pendingCancelKind == "undercut" then
+    refs.cancelUndercutBtn:SetText(string.format("Снимаю... (%d)", #uQ))
+    refs.cancelUndercutBtn:SetBackdropColor(0.50, 0.34, 0.08, 1.0)
+    refs.cancelUndercutBtn:SetEnabled(false)
+  else
+    refs.cancelUndercutBtn:SetText(string.format("Снять «Перебили» (%d)", #uQ))
+    refs.cancelUndercutBtn:SetEnabled(canAct and (not busy) and #uQ > 0)
+    refs.cancelUndercutBtn:SetBackdropColor((#uQ > 0) and 0.56 or 0.16, (#uQ > 0) and 0.14 or 0.18, (#uQ > 0) and 0.14 or 0.22, 1.0)
+  end
 
-  refs.cancelWaitBtn:SetText(string.format("Снять «Жди ...» (%d)", #wQ))
-  refs.cancelWaitBtn:SetEnabled(canAct and #wQ > 0)
-  refs.cancelWaitBtn:SetBackdropColor((#wQ > 0) and 0.44 or 0.16, (#wQ > 0) and 0.28 or 0.18, (#wQ > 0) and 0.10 or 0.22, 1.0)
+  if busy and state.pendingCancelKind == "wait" then
+    refs.cancelWaitBtn:SetText(string.format("Снимаю... (%d)", #wQ))
+    refs.cancelWaitBtn:SetBackdropColor(0.50, 0.34, 0.08, 1.0)
+    refs.cancelWaitBtn:SetEnabled(false)
+  else
+    refs.cancelWaitBtn:SetText(string.format("Снять «Жди прод.» (%d)", #wQ))
+    refs.cancelWaitBtn:SetEnabled(canAct and (not busy) and #wQ > 0)
+    refs.cancelWaitBtn:SetBackdropColor((#wQ > 0) and 0.44 or 0.16, (#wQ > 0) and 0.28 or 0.18, (#wQ > 0) and 0.10 or 0.22, 1.0)
+  end
 end
 
 function H.CancelNextInActiveQueue(kind)
@@ -2254,34 +2274,71 @@ function H.CancelNextInActiveQueue(kind)
     H.SetStatus("Открой аукцион у аукциониста!", 1.0, 0.45, 0.45)
     return
   end
+  if state.pendingCancelAid then
+    H.SetStatus("Жду подтверждения снятия от сервера (доля секунды)...", 1.0, 0.80, 0.30)
+    return
+  end
+  if C_AuctionHouse and C_AuctionHouse.IsThrottledMessageSystemReady then
+    local okR, ready = pcall(C_AuctionHouse.IsThrottledMessageSystemReady)
+    if okR and ready == false then
+      H.SetStatus("Аукцион переваривает прошлый запрос — нажми ещё раз через полсекунды!", 1.0, 0.80, 0.30)
+      return
+    end
+  end
   local uQ, wQ = H.BuildActiveCancelQueues()
   local q = (kind == "wait") and wQ or uQ
-  local tag = (kind == "wait") and "«Жди ...»" or "«Перебили»"
+  local tag = (kind == "wait") and "«Жди прод.»" or "«Перебили»"
   if #q == 0 then
-    H.SetStatus("Больше нет лотов в группе " .. tag .. " (нажми «Проверить перебития», если ещё не проверял).", 0.9, 0.78, 0.35)
+    H.SetStatus("В группе " .. tag .. " лотов нет (сначала нажми «Проверить перебития»).", 0.9, 0.78, 0.35)
     H.UpdateActiveBatchCancelButtons()
     return
   end
-  local item = q[1]
-  local ok, err = pcall(C_AuctionHouse.CancelAuction, item.auctionID)
+
+  -- Ищем первый реально отменяемый auctionID
+  local chosen = nil
+  for _, cand in ipairs(q) do
+    local canC = true
+    if C_AuctionHouse and C_AuctionHouse.CanCancelAuction then
+      local okC, resC = pcall(C_AuctionHouse.CanCancelAuction, cand.auctionID)
+      if okC and resC == false then canC = false end
+    end
+    if canC then
+      chosen = cand
+      break
+    end
+  end
+  if not chosen then
+    H.SetStatus("Сервер пока не разрешает отмену этих лотов — нажми «Обновить список»!", 1.0, 0.65, 0.30)
+    H.SafeQueryOwnedAuctions(0)
+    return
+  end
+
+  state.pendingCancelAid = chosen.auctionID
+  state.pendingCancelName = chosen.name
+  state.pendingCancelKind = kind
+  state.pendingCancelSeq = (state.pendingCancelSeq or 0) + 1
+  local mySeq = state.pendingCancelSeq
+  H.UpdateActiveBatchCancelButtons()
+
+  local ok, err = pcall(C_AuctionHouse.CancelAuction, chosen.auctionID)
   if ok then
-    state.batchCancelledIds = state.batchCancelledIds or {}
-    state.batchCancelledIds[item.auctionID] = time()
-    local left = #q - 1
-    H.SetStatus(string.format("Снято (%s): %s • осталось: %d (просто кликай дальше!)", tag, item.name, left), 1.0, 0.78, 0.30)
-    H.UpdateActiveBatchCancelButtons()
-    -- Дебаунс обновления списка с сервера, чтобы при быстрых кликах не спамить запросы
-    state.batchCancelSeq = (state.batchCancelSeq or 0) + 1
-    local mySeq = state.batchCancelSeq
+    H.SetStatus(string.format("Снимаю (%s): %s...", tag, chosen.name), 1.0, 0.80, 0.30)
+    -- Страховочный таймер на случай, если событие AUCTION_CANCELED не пришло
     if C_Timer and C_Timer.After then
-      C_Timer.After(0.65, function()
-        if state.batchCancelSeq == mySeq and state.isAHOpen then
+      C_Timer.After(2.0, function()
+        if state.pendingCancelSeq == mySeq and state.pendingCancelAid == chosen.auctionID then
+          state.pendingCancelAid = nil
+          state.pendingCancelKind = nil
           H.SafeQueryOwnedAuctions(0)
+          H.UpdateActiveBatchCancelButtons()
         end
       end)
     end
   else
+    state.pendingCancelAid = nil
+    state.pendingCancelKind = nil
     H.SetStatus("Не удалось снять лот: " .. tostring(err), 1.0, 0.4, 0.4)
+    H.UpdateActiveBatchCancelButtons()
   end
 end
 
@@ -6443,8 +6500,18 @@ local function BuildMainUI()
     if self:IsEnabled() then self:SetBackdropBorderColor(1.0, 0.35, 0.35, 1.0) end
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
     GameTooltip:AddLine("Отменить все перебитые лоты (1 клик = 1 лот)", 1.0, 0.45, 0.45)
-    GameTooltip:AddLine("Просто кликай в одну точку — каждый клик снимает следующий", 0.9, 0.9, 0.9)
-    GameTooltip:AddLine("перебитый лот (ПЕРЕСТАВИТЬ / КУПИ ХВОСТ / ЖДИ в минус).", 0.85, 0.85, 0.9)
+    local uQ = H.BuildActiveCancelQueues()
+    if #uQ == 0 then
+      GameTooltip:AddLine("Перебитых лотов нет (или сначала нажми «Проверить перебития»).", 0.85, 0.85, 0.9)
+    else
+      GameTooltip:AddLine("В очереди на снятие:", 0.85, 0.9, 1.0)
+      for i = 1, math.min(5, #uQ) do
+        GameTooltip:AddLine(string.format("  %d. %s (%s)", i, uQ[i].name, NS.FormatMoneyPlain(uQ[i].price)), 0.92, 0.92, 0.92)
+      end
+      if #uQ > 5 then
+        GameTooltip:AddLine(string.format("  ...и ещё %d шт.", #uQ - 5), 0.7, 0.78, 0.88)
+      end
+    end
     GameTooltip:Show()
   end)
   refs.cancelUndercutBtn:SetScript("OnLeave", function(self)
@@ -6452,7 +6519,7 @@ local function BuildMainUI()
     GameTooltip:Hide()
   end)
 
-  refs.cancelWaitBtn = H.CreateFlatButton(activeTopBar, 154, 26, "Снять «Жди ...» (0)", 0.16, 0.18, 0.22)
+  refs.cancelWaitBtn = H.CreateFlatButton(activeTopBar, 158, 26, "Снять «Жди прод.» (0)", 0.16, 0.18, 0.22)
   refs.cancelWaitBtn:SetPoint("LEFT", refs.cancelUndercutBtn, "RIGHT", 8, 0)
   refs.cancelWaitBtn:Disable()
   refs.cancelWaitBtn:SetScript("OnClick", function()
@@ -6461,9 +6528,19 @@ local function BuildMainUI()
   refs.cancelWaitBtn:SetScript("OnEnter", function(self)
     if self:IsEnabled() then self:SetBackdropBorderColor(1.0, 0.78, 0.30, 1.0) end
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:AddLine("Отменить все лоты «Жди продажу» (1 клик = 1 лот)", 1.0, 0.82, 0.35)
-    GameTooltip:AddLine("Просто кликай в одну точку — каждый клик снимает следующий", 0.9, 0.9, 0.9)
-    GameTooltip:AddLine("неперебитый лот со статусом «Жди ...».", 0.85, 0.85, 0.9)
+    GameTooltip:AddLine("Отменить все неперебитые «Жди продажу» (1 клик = 1 лот)", 1.0, 0.82, 0.35)
+    local _, wQ = H.BuildActiveCancelQueues()
+    if #wQ == 0 then
+      GameTooltip:AddLine("Таких лотов нет (или сначала нажми «Проверить перебития»).", 0.85, 0.85, 0.9)
+    else
+      GameTooltip:AddLine("В очереди на снятие:", 0.85, 0.9, 1.0)
+      for i = 1, math.min(5, #wQ) do
+        GameTooltip:AddLine(string.format("  %d. %s (%s)", i, wQ[i].name, NS.FormatMoneyPlain(wQ[i].price)), 0.92, 0.92, 0.92)
+      end
+      if #wQ > 5 then
+        GameTooltip:AddLine(string.format("  ...и ещё %d шт.", #wQ - 5), 0.7, 0.78, 0.88)
+      end
+    end
     GameTooltip:Show()
   end)
   refs.cancelWaitBtn:SetScript("OnLeave", function(self)
@@ -7863,9 +7940,35 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     end
 
   elseif event == "AUCTION_CANCELED" then
+    local cancelledAid = arg1 or state.pendingCancelAid
+    local nm = state.pendingCancelName
+    state.pendingCancelAid = nil
+    state.pendingCancelName = nil
+    state.pendingCancelKind = nil
+    if cancelledAid then
+      state.confirmedCanceledIds = state.confirmedCanceledIds or {}
+      state.confirmedCanceledIds[cancelledAid] = time()
+      for i = #state.ownedLots, 1, -1 do
+        if state.ownedLots[i] and state.ownedLots[i].auctionID == cancelledAid then
+          table.remove(state.ownedLots, i)
+        end
+      end
+    end
     H.SetActionMsg("Лот снят! Вещи уже прилетели на почту.", 1.0, 0.82, 0.35)
-    C_Timer.After(0.30, function()
-      H.SafeQueryOwnedAuctions(0)
+    if nm then
+      H.SetStatus("Снято: " .. tostring(nm) .. " — можно кликать следующий!", 0.25, 0.95, 0.55)
+    end
+    if state.viewMode == "active" then
+      H.RebuildDealsAndRefresh()
+    elseif H.UpdateActiveBatchCancelButtons then
+      H.UpdateActiveBatchCancelButtons()
+    end
+    state.batchCancelRefreshSeq = (state.batchCancelRefreshSeq or 0) + 1
+    local rSeq = state.batchCancelRefreshSeq
+    C_Timer.After(0.75, function()
+      if state.batchCancelRefreshSeq == rSeq and state.isAHOpen then
+        H.SafeQueryOwnedAuctions(0)
+      end
     end)
 
   elseif event == "AUCTION_HOUSE_SHOW" then
@@ -8089,6 +8192,12 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     elseif state.pendingPurchase and arg2 then
       H.CancelPendingPurchase(true)
       H.SetActionMsg("Аукцион: " .. tostring(arg2), 1.0, 0.4, 0.4)
+    elseif state.pendingCancelAid and arg2 then
+      state.pendingCancelAid = nil
+      state.pendingCancelName = nil
+      state.pendingCancelKind = nil
+      H.SetStatus("Аукцион: " .. tostring(arg2), 1.0, 0.45, 0.45)
+      if H.UpdateActiveBatchCancelButtons then H.UpdateActiveBatchCancelButtons() end
     elseif NS.Professions and NS.Professions.IsBuyPending and NS.Professions.IsBuyPending() and arg2 then
       NS.Professions.OnPurchaseFailed("Аукцион: " .. tostring(arg2))
     elseif NS.Crates and NS.Crates.IsBuyPending and NS.Crates.IsBuyPending() and arg2 then
