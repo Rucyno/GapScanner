@@ -1259,16 +1259,31 @@ function H.RefreshDisciplineState()
   end
 
   -- G3: Баннер «Режим разгрузки» во вкладке «Скупка» (если Заморожено > лимита)
+  local softMode = (state.db and state.db.softMode ~= false)
   if refs.unloadBanner then
     if frozen.isUnloadMode and state.viewMode == "gaps" then
-      refs.unloadBanner.txt:SetText(string.format(
-        "|cffff4d4dРЕЖИМ РАЗГРУЗКИ:|r Заморожено |cffffffff%s|r > лимита |cffffffff%s|r — сначала разморозь сток! (В «Скальпе» доступно <= 2g, ост. %s/10g)",
-        NS.FormatMoneyPlain(frozen.totalCopper),
-        NS.FormatMoneyPlain(frozen.limitCopper),
-        NS.FormatMoneyPlain(frozen.unloadRemainToday)
-      ))
-      refs.unloadBanner:Show()
-      if refs.scanBtn then refs.scanBtn:Disable() end
+      if softMode then
+        refs.unloadBanner:SetBackdropColor(0.24, 0.14, 0.04, 0.95)
+        refs.unloadBanner:SetBackdropBorderColor(0.95, 0.65, 0.20, 1.0)
+        refs.unloadBanner.txt:SetText(string.format(
+          "|cffffb347НАПОМИНАНИЕ:|r Заморожено |cffffffff%s|r > лимита |cffffffff%s|r — лучше сначала разгрузить сток!",
+          NS.FormatMoneyPlain(frozen.totalCopper),
+          NS.FormatMoneyPlain(frozen.limitCopper)
+        ))
+        refs.unloadBanner:Show()
+        if refs.scanBtn then refs.scanBtn:Enable() end
+      else
+        refs.unloadBanner:SetBackdropColor(0.30, 0.06, 0.08, 0.97)
+        refs.unloadBanner:SetBackdropBorderColor(1.0, 0.28, 0.28, 1.0)
+        refs.unloadBanner.txt:SetText(string.format(
+          "|cffff4d4dРЕЖИМ РАЗГРУЗКИ:|r Заморожено |cffffffff%s|r > лимита |cffffffff%s|r — сначала разморозь сток! (В «Скальпе» доступно <= 2g, ост. %s/10g)",
+          NS.FormatMoneyPlain(frozen.totalCopper),
+          NS.FormatMoneyPlain(frozen.limitCopper),
+          NS.FormatMoneyPlain(frozen.unloadRemainToday)
+        ))
+        refs.unloadBanner:Show()
+        if refs.scanBtn then refs.scanBtn:Disable() end
+      end
     else
       refs.unloadBanner:Hide()
       if refs.scanBtn then refs.scanBtn:Enable() end
@@ -3568,12 +3583,12 @@ function UI.RefreshRightPanel()
     refs.rightSummary:SetPoint("TOPRIGHT", refs.rightPanel, "TOPRIGHT", -10, sumY)
   end
   if refs.buyBox then
-    if inStats then refs.buyBox:Hide() else refs.buyBox:Show() end
+    if inStats or inBag then refs.buyBox:Hide() else refs.buyBox:Show() end
     if not inBag then
       refs.buyBox:SetBackdropColor(0.05, 0.12, 0.10, 0.9)
       refs.buyBox:SetBackdropBorderColor(0.15, 0.45, 0.35, 0.9)
       if refs.buyHdr then
-        refs.buyHdr:SetText("|cff34d399ПОКУПКА (выбери вариант или жми Купить)|r")
+        refs.buyHdr:SetText("|cff34d399ПОКУПКА|r")
       end
       if refs.startBuyBtn and not state.pendingPurchase then
         refs.startBuyBtn:SetText("1. Купить")
@@ -3586,8 +3601,9 @@ function UI.RefreshRightPanel()
       refs.sellBox:Hide()
     else
       refs.sellBox:ClearAllPoints()
-      refs.sellBox:SetPoint("TOPLEFT", refs.rightPanel, "TOPLEFT", 8, -340)
-      refs.sellBox:SetPoint("TOPRIGHT", refs.rightPanel, "TOPRIGHT", -8, -340)
+      local sellY = inBag and -252 or -318
+      refs.sellBox:SetPoint("TOPLEFT", refs.rightPanel, "TOPLEFT", 8, sellY)
+      refs.sellBox:SetPoint("TOPRIGHT", refs.rightPanel, "TOPRIGHT", -8, sellY)
       refs.sellBox:Show()
     end
   end
@@ -3942,14 +3958,14 @@ function UI.RefreshRightPanel()
   if inBag then
     state.bagLastDemandTag = demandTag
     local myBuyUnit = H.GetKnownBuyPrice(itemID) or 0
-    local bestTail = H.ApplyBagTailUI(itemID, levels, bagCount, myBuyUnit, deal)
     local minP = levels[1] and levels[1].price or 0
-    if not bestTail then
-      refs.rightSummary:SetText(string.format(
-        "Спрос: %s\nМин. цена сейчас: %s (уровней: %d)\n|cff94a3b8Хвоста перед стеной нет — можно сразу выставлять ниже.|r",
-        demandTag, NS.FormatMoney(minP), #levels
-      ))
-    end
+    local buyLine = (myBuyUnit > 0)
+      and string.format("\nТвоя закупка: |cffffd100%s|r  •  В плюс (+5%%): |cff34d399%s|r", NS.FormatMoneyPlain(myBuyUnit), NS.FormatMoneyPlain(math.ceil((myBuyUnit * 1.05) / 0.95)))
+      or "\n|cff94a3b8Закупка не записана (фарм или старый лот).|r"
+    refs.rightSummary:SetText(string.format(
+      "Спрос: %s\nМин. цена на рынке сейчас: %s (уровней: %d)%s",
+      demandTag, NS.FormatMoney(minP), #levels, buyLine
+    ))
   elseif deal then
     local canAffordAll = (cash >= deal.totalCost)
     local cashNote = ""
@@ -4152,7 +4168,7 @@ function H.StartFullScan()
     return
   end
   local _, frozen = H.RefreshDisciplineState()
-  if frozen and frozen.isUnloadMode then
+  if frozen and frozen.isUnloadMode and state.db and state.db.softMode == false then
     H.SetStatus(string.format("РЕЖИМ РАЗГРУЗКИ: заморожено %s > лимита %s! Сначала разгрузи сток в «Продаже» или работай в «Скальпе» (<=2g)!",
       NS.FormatMoneyPlain(frozen.totalCopper), NS.FormatMoneyPlain(frozen.limitCopper)), 1.0, 0.35, 0.35)
     return
@@ -4912,48 +4928,10 @@ local function BuildMainUI()
   refs.moneyText = mainFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   refs.moneyText:SetPoint("RIGHT", scaleMinusBtn, "LEFT", -14, 0)
 
-  -- S4: В шапке «Лимиты» + «Ещё v» (Профессии, Распыл, Спрос, Калькулятор, 3 в ряд — ничего не удалено!) + «WoW AH»
-  local moreMenu = CreateFrame("Frame", nil, mainFrame, "BackdropTemplate")
-  refs.moreMenu = moreMenu
-  moreMenu:SetSize(164, 134)
-  moreMenu:SetFrameStrata("DIALOG")
-  moreMenu:SetBackdrop(BACKDROP_MAIN)
-  moreMenu:SetBackdropColor(0.06, 0.09, 0.14, 0.98)
-  moreMenu:SetBackdropBorderColor(0.0, 0.85, 1.0, 0.95)
-  moreMenu:Hide()
-
-  local moreItems = {
-    { label = "Профессии (1–300)",     fn = function() if SwitchPage then SwitchPage("profs") end end },
-    { label = "Распыл шмота (З/С)",    fn = function() if SwitchPage then SwitchPage("de") end end },
-    { label = "Таблица спроса",        fn = function() if SwitchPage then SwitchPage("demand") end end },
-    { label = "Калькулятор",           fn = function() if NS.Calculator and NS.Calculator.Toggle then NS.Calculator.Toggle(mainFrame, state.db) end end },
-    { label = "Мини-игра «3 в ряд»",   fn = function() if NS.Match3 and NS.Match3.Toggle then NS.Match3.Toggle() end end },
-  }
-  for mi, md in ipairs(moreItems) do
-    local mb = H.CreateFlatButton(moreMenu, 152, 22, md.label, 0.10, 0.15, 0.22)
-    mb:SetPoint("TOPLEFT", moreMenu, "TOPLEFT", 6, -6 - (mi - 1) * 25)
-    mb:SetScript("OnClick", function()
-      moreMenu:Hide()
-      md.fn()
-    end)
-  end
-
-  refs.moreBtn = H.CreateFlatButton(mainFrame, 60, 22, "Ещё v", 0.14, 0.20, 0.30)
-  refs.moreBtn:SetPoint("RIGHT", refs.moneyText, "LEFT", -12, 0)
-  refs.moreBtn:SetScript("OnClick", function(self)
-    if moreMenu:IsShown() then
-      moreMenu:Hide()
-    else
-      moreMenu:ClearAllPoints()
-      moreMenu:SetPoint("TOPRIGHT", self, "BOTTOMRIGHT", 0, -4)
-      moreMenu:Show()
-    end
-  end)
-
+  -- В шапке только самое нужное: «Лимиты» + «WoW AH» (убраны Ещё v, Калькулятор, 3 в ряд, Распыл, Спрос)
   refs.limitsBtn = H.CreateFlatButton(mainFrame, 68, 22, "Лимиты", 0.34, 0.18, 0.22)
-  refs.limitsBtn:SetPoint("RIGHT", refs.moreBtn, "LEFT", -6, 0)
+  refs.limitsBtn:SetPoint("RIGHT", refs.moneyText, "LEFT", -12, 0)
   refs.limitsBtn:SetScript("OnClick", function()
-    moreMenu:Hide()
     if NS.RiskGuard and NS.RiskGuard.OpenSettingsModal then
       NS.RiskGuard.OpenSettingsModal(state.db, H.GetRiskHost(), function()
         if refs.sniperSecInput then refs.sniperSecInput:SetText(tostring(state.db.scalpIntervalSec or 15)) end
@@ -4965,7 +4943,7 @@ local function BuildMainUI()
   refs.limitsBtn:SetScript("OnEnter", function(self)
     self:SetBackdropBorderColor(1.0, 0.55, 0.35, 1.0)
     GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:AddLine("Настройки дисциплины v0.4 и Стоп-лист 48ч", 1.0, 0.72, 0.35)
+    GameTooltip:AddLine("Настройки лимитов, Мягкий режим и Стоп-лист", 1.0, 0.72, 0.35)
     GameTooltip:AddLine("Лимит заморозки (30g), дневной стоп (-3g), потолок Скальпа и разбан товаров.", 0.9, 0.9, 0.9)
     GameTooltip:Show()
   end)
@@ -4978,7 +4956,6 @@ local function BuildMainUI()
   refs.wowUiBtn = H.CreateFlatButton(mainFrame, 66, 22, "WoW AH", 0.34, 0.24, 0.10)
   refs.wowUiBtn:SetPoint("RIGHT", refs.limitsBtn, "LEFT", -6, 0)
   refs.wowUiBtn:SetScript("OnClick", function()
-    moreMenu:Hide()
     mainFrame:Hide()
     H.RestoreBlizzardAH()
   end)
@@ -6573,19 +6550,17 @@ local function BuildMainUI()
   btnSniperAdd:SetScript("OnClick", DoAddToSniperFromInput)
   refs.sniperAddInput:SetScript("OnEnterPressed", DoAddToSniperFromInput)
 
-  -- S4: Чистый порядок вкладок v0.4: Скупка, Скальп, Продажа, Мои лоты, Итоги | Справочник: Тренды, Ящики
-  -- (Профессии, Распыл, Спрос, Калькулятор, 3 в ряд — аккуратно в кнопке «Ещё v» в шапке!)
+  -- Чистый порядок боковых закладок справа: Скупка, Скальп, Продажа, Мои лоты, Итоги | Справочник: Тренды, Ящики, Профессии
+  -- (Калькулятор, 3 в ряд, Распыл и Таблица спроса полностью убраны из интерфейса!)
   local tabDefs = {
     { key = "gaps",   label = "Скупка",    r = 0.00, g = 0.44, b = 0.54, subtitle = "Скупка",                   side = true },
     { key = "sniper", label = "Скальп",    r = 0.52, g = 0.34, b = 0.06, subtitle = "Скальпинг (Проверенные)",  side = true },
     { key = "bag",    label = "Продажа",   r = 0.08, g = 0.34, b = 0.56, subtitle = "Продажа",                  side = true },
     { key = "active", label = "Мои лоты",  r = 0.46, g = 0.24, b = 0.14, subtitle = "Мои лоты",                 side = true },
-    { key = "stats",  label = "Итоги",     r = 0.36, g = 0.22, b = 0.50, subtitle = "Итоги и дисциплина",       side = true },
+    { key = "stats",  label = "Итоги",     r = 0.36, g = 0.22, b = 0.50, subtitle = "Итоги",                    side = true },
     { key = "trends", label = "Тренды",    r = 0.06, g = 0.34, b = 0.50, subtitle = "Тренды и лучшие часы",     side = true, refGroup = true },
     { key = "crates", label = "Ящики",     r = 0.08, g = 0.42, b = 0.36, subtitle = "Справочник ящиков",        side = true, refGroup = true },
-    { key = "profs",  label = "Профессии", r = 0.46, g = 0.32, b = 0.10, subtitle = "Профессии (1–300)",        side = false },
-    { key = "de",     label = "Распыл",    r = 0.42, g = 0.16, b = 0.56, subtitle = "Распыл зелёнки и синьки",  side = false },
-    { key = "demand", label = "Спрос",     r = 0.08, g = 0.38, b = 0.28, subtitle = "Таблица спроса",           side = false },
+    { key = "profs",  label = "Профессии", r = 0.46, g = 0.32, b = 0.10, subtitle = "Профессии (1–300)",        side = true, refGroup = true },
   }
 
   local function UpdateSideTabsVisual()
@@ -7080,94 +7055,24 @@ local function BuildMainUI()
   refs.rightSummary:SetPoint("TOPRIGHT", -10, -186)
   refs.rightSummary:SetJustifyH("LEFT")
 
-  -- Блок ПОКУПКИ (с быстрыми кнопками вариантов выкупа — без ручного ввода!)
+  -- Простой и понятный блок ПОКУПКИ (1 поле Кол-во + 1 кнопка Купить, без лишних «этапных» кнопок!)
   local buyBox = CreateFrame("Frame", nil, rightPanel, "BackdropTemplate")
   refs.buyBox = buyBox
   buyBox:SetPoint("TOPLEFT", 8, -252)
   buyBox:SetPoint("TOPRIGHT", -8, -252)
-  buyBox:SetHeight(84)
+  buyBox:SetHeight(60)
   buyBox:SetBackdrop(BACKDROP_MAIN)
   buyBox:SetBackdropColor(0.05, 0.12, 0.10, 0.9)
   buyBox:SetBackdropBorderColor(0.15, 0.45, 0.35, 0.9)
 
   local buyHdr = buyBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
   buyHdr:SetPoint("TOPLEFT", 8, -6)
-  buyHdr:SetText("|cff34d399ПОКУПКА (выбери вариант или жми Купить)|r")
+  buyHdr:SetText("|cff34d399ПОКУПКА|r")
   refs.buyHdr = buyHdr
-
-  -- 3 быстрые кнопки вариантов выкупа по уровням стакана (напр. [2 шт: +5s] [6 шт: +14s] [12 шт: +23s*])
   refs.buyVariantBtns = {}
-  for vIdx = 1, 3 do
-    local vb = H.CreateFlatButton(buyBox, 98, 22, "", 0.08, 0.14, 0.16)
-    vb:SetPoint("TOPLEFT", buyBox, "TOPLEFT", 8 + (vIdx - 1) * 104, -24)
-    vb:Hide()
-    vb:SetScript("OnClick", function(self)
-      if not self.varData then return end
-      if self.varData.isTailOpt then
-        H.ApplySelectedBagTailOpt(self.varData)
-        return
-      end
-      local q = self.varData.qty
-      if refs.buyQtyInput then
-        refs.buyQtyInput:SetText(tostring(q))
-      end
-      H.HighlightSelectedBuyVariant(q)
-      H.UpdateSellDepositLine(self.itemID, q, self.varData.profit)
-    end)
-    vb:SetScript("OnEnter", function(self)
-      self:SetBackdropBorderColor(0.0, 0.95, 1.0, 1.0)
-      local vd = self.varData
-      if not vd then return end
-      if vd.isTailOpt then
-        H.ShowBagTailTooltip(self, vd, self.itemID)
-        return
-      end
-      local dl = self.dealRef
-      if not dl then return end
-      GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-      GameTooltip:ClearLines()
-      local lvlLabel = vd.isHalf and "Осторожный заход (половина)"
-        or (vd.levelIdx == 1 and "Уровень 1" or string.format("Уровни 1–%d", vd.levelIdx or 1))
-      local recTag = (vd.qty == dl.buyQty) and "  |cff34d399[РЕКОМ.]|r" or ""
-      GameTooltip:AddLine(string.format("%s — %d шт%s", lvlLabel, vd.qty, recTag), 0.0, 0.9, 1.0)
-      GameTooltip:AddLine(" ")
-      GameTooltip:AddDoubleLine("Затраты на выкуп:", NS.FormatMoneyPlain(vd.cost), 0.85, 0.85, 0.85, 1.0, 0.85, 0.25)
-      GameTooltip:AddDoubleLine(
-        string.format("Если продать по стене (%s):", NS.FormatMoneyPlain(dl.sellPrice)),
-        "+" .. NS.FormatMoneyPlain(vd.profit),
-        0.85, 0.85, 0.85, 0.2, 0.95, 0.55
-      )
-      if vd.nextSellPrice and vd.nextSellPrice < dl.sellPrice then
-        local sp = vd.stopHereProfit or 0
-        local spTxt = (sp >= 0) and ("+" .. NS.FormatMoneyPlain(sp)) or ("-" .. NS.FormatMoneyPlain(math.abs(sp)))
-        GameTooltip:AddDoubleLine(
-          string.format("Если продать сразу по след. уровню (%s):", NS.FormatMoneyPlain(vd.nextSellPrice)),
-          spTxt,
-          0.75, 0.82, 0.90,
-          sp >= 0 and 0.35 or 1.0, sp >= 0 and 0.85 or 0.4, sp >= 0 and 1.0 or 0.4
-        )
-      end
-      GameTooltip:AddLine(" ")
-      local dep2 = H.CalcDepositSafe(self.itemID, 1, vd.qty)
-      local dep8 = H.CalcDepositSafe(self.itemID, 2, vd.qty)
-      GameTooltip:AddDoubleLine(
-        "Риск депозита (отмена/истеч.):",
-        string.format("2ч: %s | 8ч: %s", NS.FormatMoneyPlain(dep2), NS.FormatMoneyPlain(dep8)),
-        0.75, 0.82, 0.90, 1.0, 0.82, 0.35
-      )
-      GameTooltip:AddLine("Клик — сразу подставит это количество для покупки.", 0.60, 0.78, 0.90)
-      GameTooltip:Show()
-    end)
-    vb:SetScript("OnLeave", function(self)
-      GameTooltip:Hide()
-      local curQ = refs.buyQtyInput and tonumber(refs.buyQtyInput:GetText()) or 0
-      H.HighlightSelectedBuyVariant(curQ)
-    end)
-    refs.buyVariantBtns[vIdx] = vb
-  end
 
   local bqLbl = buyBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  bqLbl:SetPoint("TOPLEFT", 8, -54)
+  bqLbl:SetPoint("TOPLEFT", 8, -32)
   bqLbl:SetText("Кол-во:")
 
   refs.buyQtyInput = H.CreateInputBox(buyBox, 44, 24, "0")

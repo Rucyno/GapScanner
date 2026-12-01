@@ -532,6 +532,11 @@ function RG.CheckBuyAllowed(db, itemID, costCopper, qty, itemMeta, contextMode, 
   RG.SyncStopList(db, fs, frozen)
   local dStop = RG.CheckDailyStop(db, fs.daily)
 
+  -- Мягкий режим (по умолчанию): все цифры и предупреждения видны, но кнопки не блокируются!
+  if db and db.softMode ~= false then
+    return true, nil, nil, fs, frozen, dStop
+  end
+
   -- G4: Дневной стоп-лосс блокирует покупки ВО ВСЕХ вкладках
   if dStop.blocked then
     return false, "DAILY_STOP", string.format(
@@ -793,7 +798,7 @@ local stopRows = {}
 function RG.OpenSettingsModal(db, host, onChanged)
   if not settingsModal then
     settingsModal = CreateFrame("Frame", "GapScannerLimitsModal", UIParent, "BackdropTemplate")
-    settingsModal:SetSize(480, 460)
+    settingsModal:SetSize(480, 492)
     settingsModal:SetPoint("CENTER")
     settingsModal:SetFrameStrata("DIALOG")
     settingsModal:SetBackdrop(BACKDROP_MODAL)
@@ -842,15 +847,22 @@ function RG.OpenSettingsModal(db, host, onChanged)
     lCr:SetPoint("LEFT", settingsModal.skipCratesCb, "RIGHT", 4, 0)
     lCr:SetText("Не показывать подтверждение покупки для ящиков (деп 1c)")
 
+    settingsModal.softModeCb = CreateFrame("CheckButton", nil, settingsModal, "UICheckButtonTemplate")
+    settingsModal.softModeCb:SetSize(22, 22)
+    settingsModal.softModeCb:SetPoint("TOPLEFT", 12, -210)
+    local lSoft = settingsModal.softModeCb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    lSoft:SetPoint("LEFT", settingsModal.softModeCb, "RIGHT", 4, 0)
+    lSoft:SetText("|cff34d399Мягкий режим (только подсказки, не блокировать кнопки)|r")
+
     settingsModal.saveBtn = makeBtn(settingsModal, 160, 26, "Сохранить лимиты", 0.08, 0.48, 0.30)
-    settingsModal.saveBtn:SetPoint("TOPLEFT", 14, -214)
+    settingsModal.saveBtn:SetPoint("TOPLEFT", 14, -242)
 
     local slHdr = settingsModal:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    slHdr:SetPoint("TOPLEFT", 14, -252)
+    slHdr:SetPoint("TOPLEFT", 14, -280)
     slHdr:SetText("|cffff7849Стоп-лист 48ч (2 минуса подряд или сток >24ч):|r")
 
     local sf = CreateFrame("ScrollFrame", nil, settingsModal, "UIPanelScrollFrameTemplate")
-    sf:SetPoint("TOPLEFT", 14, -274)
+    sf:SetPoint("TOPLEFT", 14, -302)
     sf:SetPoint("BOTTOMRIGHT", -32, 14)
     local sc = CreateFrame("Frame", nil, sf)
     sc:SetWidth(420)
@@ -859,7 +871,7 @@ function RG.OpenSettingsModal(db, host, onChanged)
     settingsModal.sc = sc
 
     settingsModal.emptyLbl = settingsModal:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    settingsModal.emptyLbl:SetPoint("TOPLEFT", 18, -284)
+    settingsModal.emptyLbl:SetPoint("TOPLEFT", 18, -312)
     settingsModal.emptyLbl:SetText("Стоп-лист пуст — все товары доступны!")
   end
 
@@ -873,6 +885,7 @@ function RG.OpenSettingsModal(db, host, onChanged)
   settingsModal.scalpInp:SetText(tostring(db.scalpIntervalSec or db.sniperInterval or 15))
   settingsModal.autoDurCb:SetChecked(db.sellDurationAuto ~= false)
   settingsModal.skipCratesCb:SetChecked(db.skipBuyConfirmCrates and true or false)
+  settingsModal.softModeCb:SetChecked(db.softMode ~= false)
 
   settingsModal.saveBtn:SetScript("OnClick", function()
     local f = tonumber(settingsModal.freezeInp:GetText())
@@ -889,6 +902,7 @@ function RG.OpenSettingsModal(db, host, onChanged)
     end
     db.sellDurationAuto = settingsModal.autoDurCb:GetChecked() and true or false
     db.skipBuyConfirmCrates = settingsModal.skipCratesCb:GetChecked() and true or false
+    db.softMode = settingsModal.softModeCb:GetChecked() and true or false
     if onChanged then onChanged() end
     settingsModal:Hide()
   end)

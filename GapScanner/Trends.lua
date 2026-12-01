@@ -1075,14 +1075,6 @@ function Trends.Build(parent, hostCallbacks)
   sellHrHdr:SetText("|cff34d399Когда лучше продавать (мои продажи, 14д — ТОП-3 часа зелёным):|r")
   tRefs.sellHrHdr = sellHrHdr
 
-  local openDemandBtn = H.CreateBtn(sellHrBox, 82, 18, "Спрос ->", 0.08, 0.36, 0.30)
-  openDemandBtn:SetPoint("TOPRIGHT", -6, -4)
-  openDemandBtn:SetScript("OnClick", function()
-    if tState.host and tState.host.openDemandTab then
-      tState.host.openDemandTab()
-    end
-  end)
-
   tRefs.sellHrSummary = sellHrBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   tRefs.sellHrSummary:SetPoint("TOPLEFT", 8, -22)
   tRefs.sellHrSummary:SetPoint("TOPRIGHT", -8, -22)
