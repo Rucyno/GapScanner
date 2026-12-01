@@ -7344,27 +7344,6 @@ local function BuildMainUI()
         end
         return
       end
-
-      -- G7: Модалка подтверждения покупки в 1 клик (если не включён пропуск для ящиков 1c)
-      local skipCrate = state.db.skipBuyConfirmCrates and H.IsFlatOneCopperItem(itemID)
-      if (state.viewMode == "gaps" or state.viewMode == "sniper") and (not skipCrate) and NS.RiskGuard.OpenBuyConfirmModal then
-        local dur = H.RecommendDuration2or8(itemID, qty, nil, itemMeta) or (state.db.sellDuration or 2)
-        local dep = H.CalcDepositSafe(itemID, dur, qty)
-        local fIt = frozen and frozen.items and frozen.items[itemID]
-        NS.RiskGuard.OpenBuyConfirmModal({
-          itemID = itemID,
-          name = (itemMeta and itemMeta.name) or (idToNameCache and idToNameCache[itemID]) or ("#" .. tostring(itemID)),
-          qty = qty,
-          cost = estCost,
-          frozenBefore = frozen and frozen.totalCopper or 0,
-          freezeLimit = frozen and frozen.limitCopper or 300000,
-          deposit = dep,
-          durLabel = DURATION_LABELS[dur] or "8ч",
-          loss3d = fs and fs.loss3dByItem and fs.loss3dByItem[itemID] or 0,
-          lastStockAgeH = fIt and fIt.ageHours or 0,
-        }, state.db, ExecutePurchaseStart)
-        return
-      end
     end
 
     ExecutePurchaseStart()
