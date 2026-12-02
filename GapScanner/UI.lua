@@ -1598,6 +1598,64 @@ function H.SortDealsTable()
 end
 
 -- Пересчёт и пересортировка таблицы сделок из уже просканированных данных (МГНОВЕННО)
+-- Умный подбор цены продажи для [ФЛИП] в «Продаже»:
+-- 1) Перешагивает мелкий перебивший хвост (остаток 1-10 шт), если за ним в стакане есть реальная стена >= безубытка!
+-- 2) Если рынок чуть просел, пока забирал с почты (до -15%, или до -22% для 1c ящиков/заданий),
+--    держит цену минимум в БЕЗУБЫТОК (0% чистыми после 5% комиссии — тег [В 0]), а не сливает в минус!
+function H.PickSmartBagSellPrice(itemID, levels, buyUnit, deal)
+  local minP = (levels and levels[1] and levels[1].price) or 0
+  local baseP = (deal and deal.sellPrice) or minP
+  if not buyUnit or buyUnit <= 0 then
+    return baseP, nil
+  end
+  local breakEven = math.ceil(buyUnit / 0.95)
+  -- Если уже в плюсе или в 0 по базовой стене — отлично!
+  if baseP >= breakEven then
+    return baseP, nil
+  end
+  -- Ищем в первых 10 уровнях живого стакана реальную стену (>= breakEven и не космос <= breakEven * 1.25)
+  local maxReasonable = math.floor(breakEven * 1.25 + 0.5)
+  local minWall = (state.db and tonumber(state.db.minWallQty)) or 5
+  local wallCandidate = nil
+  local firstAboveBE = nil
+  local qtyBelow = 0
+  for i = 1, math.min(#(levels or {}), 10) do
+    local lv = levels[i]
+    if lv and (lv.price or 0) > 0 then
+      if lv.price < breakEven then
+        if not lv.isOwner then
+          qtyBelow = qtyBelow + (lv.qty or 0)
+        end
+      else
+        if lv.price <= maxReasonable then
+          if not firstAboveBE then firstAboveBE = lv.price end
+          local reqW = (lv.price >= 10000) and 3 or minWall
+          if (lv.qty or 0) >= reqW and not wallCandidate then
+            wallCandidate = lv.price
+            break
+          end
+        else
+          break
+        end
+      end
+    end
+  end
+  -- Если перед стеной лежит небольшой хвост (<= 15 шт) и в стакане есть стена >= безубытка — встаём по стене в плюс!
+  if wallCandidate and qtyBelow <= 15 then
+    return wallCandidate, "wall"
+  end
+  if firstAboveBE and qtyBelow <= 8 then
+    return firstAboveBE, "wall"
+  end
+  -- Иначе проверяем, насколько рынок просел от безубытка: если просадка умеренная — держим ровно [В 0]!
+  local isFlat = H.IsFlatOneCopperItem(itemID)
+  local maxDipPct = isFlat and 0.22 or 0.15
+  if minP > 0 and minP >= math.floor(breakEven * (1.0 - maxDipPct)) then
+    return breakEven, "breakeven"
+  end
+  return baseP, nil
+end
+
 function H.RebuildDealsAndRefresh()
   local cfg = H.GetCurrentConfig()
   local onlyHot = state.db.onlyHot and true or false
@@ -2000,8 +2058,8 @@ function H.RebuildDealsAndRefresh()
         local lv1 = entry.levels and entry.levels[1]
         local minP = lv1 and lv1.price or 0
         local deal = NS.Analyzer.AnalyzeOrderBook(entry.levels, H.BuildItemAnalyzeConfig(entry.item, cfg, true))
-        local sellP = (deal and deal.sellPrice) or minP
         local buyUnit = H.GetKnownBuyPrice(itemID)
+        local sellP, bagPriceMode = H.PickSmartBagSellPrice(itemID, entry.levels, buyUnit, deal)
         if (not onlyFlips) or (buyUnit ~= nil) then
           local estProfitUnit = 0
           local estTotalProfit = 0
@@ -2023,6 +2081,7 @@ function H.RebuildDealsAndRefresh()
             buyQty = inBag,
             firstPrice = buyUnit or 0,
             sellPrice = sellP,
+            bagPriceMode = bagPriceMode,
             totalCost = (buyUnit or sellP) * inBag,
             profitPerUnit = estProfitUnit,
             totalProfit = estTotalProfit,
@@ -2326,7 +2385,7 @@ function H.ChooseBestSellPlanForRow(deal)
   local expectedProfit = buyUnit and (netTotal - buyUnit * qty) or netTotal
   local allowNearZero = state.db and state.db.bagAllowNearZero and true or false
   local isNearZeroUnfreeze = false
-  if expectedProfit <= 0 then
+  if expectedProfit < 0 then
     if allowNearZero and buyUnit and buyUnit > 0 then
       local invested = buyUnit * qty
       local lossPct = (invested > 0) and ((-expectedProfit) / invested) or 1.0
@@ -2995,12 +3054,18 @@ function UI.RefreshDealList()
         elseif deal.isBagRow then
           local tag
           if deal.hasBuyPrice then
-            tag = ((deal.profitPerUnit or 0) >= 0) and "|cff34d399[ФЛИП]|r " or "|cffff6b6b[ФЛИП]|r "
+            if deal.bagPriceMode == "breakeven" then
+              tag = "|cfffbbf24[В 0]|r "
+            else
+              tag = ((deal.profitPerUnit or 0) >= 0) and "|cff34d399[ФЛИП]|r " or "|cffff6b6b[ФЛИП]|r "
+            end
           else
             tag = "|cff38bdf8[ФАРМ]|r "
           end
           local tailTag = ""
-          if deal.bagTailVerdict == "good" then
+          if deal.bagPriceMode == "wall" then
+            tailTag = "|cff34d399[СТЕНА]|r "
+          elseif deal.bagTailVerdict == "good" then
             tailTag = "|cff34d399[ХВОСТ+]|r "
           elseif deal.bagTailVerdict == "rescue" then
             tailTag = "|cffffd100[ХВОСТ~]|r "
@@ -4149,6 +4214,12 @@ function UI.RefreshRightPanel()
   refs.sellBagText:SetText(string.format("В сумке сейчас: |cffffffff%d шт|r", bagCount))
 
   local suggestedSellCopper = (deal and deal.sellPrice) or (levels[1] and levels[1].price) or 0
+  if inBag then
+    local smartP = H.PickSmartBagSellPrice(itemID, levels, H.GetKnownBuyPrice(itemID), deal)
+    if smartP and smartP > 0 then
+      suggestedSellCopper = smartP
+    end
+  end
 
   -- Автопилот длительности (строго 2ч / 8ч; 24ч только по ручному клику!)
   if not state.userTouchedDuration then
