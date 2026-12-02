@@ -111,6 +111,7 @@ function NS.Analyzer.AnalyzeOrderBook(levels, cfg)
   end
 
   local minProfitCopper = (cfg and cfg.minProfitCopper) or 500      -- по умолчанию 5s
+  local minProfitPct    = (cfg and cfg.minProfitPct ~= nil) and cfg.minProfitPct or 0.12 -- ФИКС 2: мин. % маржи (дефолт 12%)
   local maxBudgetCopper = (cfg and cfg.maxBudgetCopper) or 100000   -- по умолчанию 10g (0 = без лимита)
   local maxBuyQty       = (cfg and cfg.maxBuyQty) or 40             -- по умолчанию до 40 шт за раз
   local refPrice        = (cfg and cfg.refPrice) or 0               -- ориентировочная рыночная цена товара
@@ -233,8 +234,10 @@ function NS.Analyzer.AnalyzeOrderBook(levels, cfg)
             -- Поправка на риск сгоревшего депозита (если передана функция расчёта депозита)
             local depRisk = (calcDepositFn and calcDepositFn(buyQty)) or 0
             local safeProfit = totalProfit - math.floor(baseFailProb * depRisk)
+            -- ФИКС 2: процентный порог маржи = totalProfit / (sellPrice * buyQty * 0.95)
+            local marginPct = (totalNetRevenue > 0) and (totalProfit / totalNetRevenue) or 0
 
-            if totalProfit > 0 and profitPerUnit >= minProfitCopper and (not autoLimit or safeProfit > 0) then
+            if totalProfit > 0 and profitPerUnit >= minProfitCopper and marginPct >= minProfitPct and (not autoLimit or safeProfit > 0) then
               local roiPct = totalCost > 0 and math.floor((totalProfit / totalCost) * 100 + 0.5) or 0
               local candidate = {
                 buyQty = buyQty,
@@ -247,6 +250,7 @@ function NS.Analyzer.AnalyzeOrderBook(levels, cfg)
                 wallQty = wallQty,
                 profitPerUnit = profitPerUnit,
                 totalProfit = totalProfit,
+                marginPct = marginPct,
                 safeProfit = safeProfit,
                 depRisk = depRisk,
                 safeCap = safeCap,

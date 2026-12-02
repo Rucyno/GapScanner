@@ -23,6 +23,7 @@ local BACKDROP_MAIN = {
 
 local DEFAULT_DB = {
   minProfitSilver = 3,
+  minProfitPct = 12,  -- ФИКС 2: минимальный % маржи от чистой выручки (дефолт 12%)
   maxBudgetGold = 5,
   maxBuyQty = 25,
   minWallQty = 5,     -- Мин. стена для обычных товаров (< 1g)
@@ -1198,10 +1199,13 @@ end
 function H.GetCurrentConfig()
   local db = state.db
   local minProfit = math.max(0, math.floor((tonumber(db.minProfitSilver) or 5) * 100 + 0.5))
+  local minPctRaw = (db.minProfitPct ~= nil) and tonumber(db.minProfitPct) or 12
+  local minProfitPct = math.max(0, math.min(95, minPctRaw or 12)) / 100.0
   local maxBudget = math.max(0, math.floor((tonumber(db.maxBudgetGold) or 10) * 10000 + 0.5))
   local maxQty = math.max(0, math.floor(tonumber(db.maxBuyQty) or 40))
   return {
     minProfitCopper = minProfit,
+    minProfitPct = minProfitPct,
     maxBudgetCopper = maxBudget,
     maxBuyQty = maxQty,
     autoLimit = (db.autoLimit ~= false),
@@ -1292,6 +1296,7 @@ function H.BuildItemAnalyzeConfig(item, baseCfg, forceNoAutoLimit)
     or nil
   return {
     minProfitCopper = base.minProfitCopper,
+    minProfitPct = forceNoAutoLimit and 0 or (base.minProfitPct ~= nil and base.minProfitPct or 0.12),
     maxBudgetCopper = base.maxBudgetCopper,
     maxBuyQty = base.maxBuyQty,
     autoLimit = (not forceNoAutoLimit) and base.autoLimit or false,
@@ -1336,6 +1341,103 @@ function H.ResumeIfAutoPaused()
       H.SetStatus(string.format("Продолжаю скан (%d / %d) • найдено дырок: %d", idx, tot, #state.deals), 0.3, 0.85, 1.0)
       if refs.pauseBtn then refs.pauseBtn:SetText("Пауза") end
     end
+  end
+end
+
+-- ФИКС 1: Валидация ручного количества покупки по живым уровням стакана (защита от кейса Оленины!).
+-- Кнопку покупки НЕ блокирует: если realMarginPct < 0.12 ИЛИ realAvg > firstPrice * 1.25,
+-- показывает жёлтое предупреждение над полем «Кол-во» + кнопку «Вернуть безопасное кол-во».
+function H.UpdateManualBuyQtyWarning()
+  if not (refs.buyBox and refs.buyQtyInput and refs.buyWarnText and refs.buyRestoreSafeBtn and refs.buyQtyLbl) then
+    return nil
+  end
+  local function HideWarn()
+    refs.buyWarnText:Hide()
+    refs.buyRestoreSafeBtn:Hide()
+    refs.buyBox:SetHeight(60)
+    refs.buyBox:SetBackdropBorderColor(0.15, 0.45, 0.35, 0.9)
+    refs.buyQtyLbl:ClearAllPoints()
+    refs.buyQtyLbl:SetPoint("TOPLEFT", refs.buyBox, "TOPLEFT", 8, -32)
+    if refs.sellBox and state.viewMode ~= "bag" and state.viewMode ~= "stats" and state.viewMode ~= "active" then
+      refs.sellBox:ClearAllPoints()
+      refs.sellBox:SetPoint("TOPLEFT", refs.rightPanel, "TOPLEFT", 8, -318)
+      refs.sellBox:SetPoint("TOPRIGHT", refs.rightPanel, "TOPRIGHT", -8, -318)
+    end
+  end
+
+  local itemID = state.selectedItemID
+  if (not itemID) or state.viewMode == "bag" or state.viewMode == "stats" or state.viewMode == "active" then
+    HideWarn()
+    return nil
+  end
+  local qty = math.floor(tonumber(refs.buyQtyInput:GetText()) or 0)
+  local sc = state.scannedData[itemID] or state.bagScannedData[itemID]
+  local lvls = sc and sc.levels
+  if qty <= 0 or (not lvls) or #lvls == 0 then
+    HideWarn()
+    return nil
+  end
+
+  local firstPrice = lvls[1].price or 0
+  if firstPrice <= 0 then
+    HideWarn()
+    return nil
+  end
+
+  local totalCost = 0
+  local remQ = qty
+  local levelsEaten = 0
+  for idx, lv in ipairs(lvls) do
+    if remQ <= 0 then break end
+    local tk = math.min(remQ, lv.qty or 0)
+    if tk > 0 then
+      totalCost = totalCost + tk * (lv.price or 0)
+      remQ = remQ - tk
+      levelsEaten = idx
+    end
+  end
+  if remQ > 0 and lvls[#lvls] then
+    totalCost = totalCost + remQ * (lvls[#lvls].price or 0)
+  end
+
+  local realAvg = totalCost / qty
+  local cfg = H.GetCurrentConfig()
+  local deal = (sc and sc.item) and NS.Analyzer.AnalyzeOrderBook(lvls, H.BuildItemAnalyzeConfig(sc.item, cfg, false)) or nil
+  local sellPrice = (deal and deal.sellPrice)
+    or (lvls[levelsEaten + 1] and lvls[levelsEaten + 1].price)
+    or (lvls[#lvls] and lvls[#lvls].price)
+    or firstPrice
+  local tailQty = (deal and deal.buyQty and deal.buyQty > 0) and deal.buyQty or math.max(1, lvls[1].qty or 1)
+
+  local netSell = sellPrice * 0.95
+  local realMarginPct = (netSell > 0) and ((netSell - realAvg) / netSell) or -1
+  local minPct = math.max(0.12, (cfg and cfg.minProfitPct) or 0.12)
+  local avgSpiked = (realAvg > firstPrice * 1.25)
+  local lowMargin = (realMarginPct < minPct)
+
+  if lowMargin or avgSpiked then
+    local marginDisplay = math.floor(realMarginPct * 100 + 0.5)
+    refs.buyWarnText:SetText(string.format(
+      "|cffffd100Внимание: %d шт съедает %d ур., ср. %s вместо %s, маржа %d%%. Реком: %d шт|r",
+      qty, levelsEaten, NS.FormatMoneyPlain(math.floor(realAvg + 0.5)), NS.FormatMoneyPlain(firstPrice), marginDisplay, tailQty
+    ))
+    refs.buyWarnText:Show()
+    refs.buyRestoreSafeBtn._safeQty = tailQty
+    refs.buyRestoreSafeBtn:SetText(string.format("Вернуть безопасное кол-во (%d)", tailQty))
+    refs.buyRestoreSafeBtn:Show()
+    refs.buyBox:SetHeight(112)
+    refs.buyBox:SetBackdropBorderColor(1.0, 0.78, 0.20, 1.0)
+    refs.buyQtyLbl:ClearAllPoints()
+    refs.buyQtyLbl:SetPoint("TOPLEFT", refs.buyBox, "TOPLEFT", 8, -84)
+    if refs.sellBox then
+      refs.sellBox:ClearAllPoints()
+      refs.sellBox:SetPoint("TOPLEFT", refs.rightPanel, "TOPLEFT", 8, -370)
+      refs.sellBox:SetPoint("TOPRIGHT", refs.rightPanel, "TOPRIGHT", -8, -370)
+    end
+    return { risky = true, levelsEaten = levelsEaten, realAvg = realAvg, realMarginPct = realMarginPct, tailQty = tailQty }
+  else
+    HideWarn()
+    return { risky = false, levelsEaten = levelsEaten, realAvg = realAvg, realMarginPct = realMarginPct, tailQty = tailQty }
   end
 end
 
@@ -4194,6 +4296,7 @@ function UI.RefreshRightPanel()
     if not state.pendingPurchase then
       refs.buyQtyInput:SetText(tostring(defaultQty))
       refs.startBuyBtn:SetEnabled(cash >= deal.firstPrice and defaultQty > 0)
+      H.UpdateManualBuyQtyWarning()
     end
   else
     local minP = levels[1] and levels[1].price or 0
@@ -4207,6 +4310,7 @@ function UI.RefreshRightPanel()
     if not state.pendingPurchase then
       refs.buyQtyInput:SetText(levels[1] and tostring(levels[1].qty) or "0")
       refs.startBuyBtn:SetEnabled(minP > 0 and cash >= minP and not (levels[1] and levels[1].isOwner))
+      H.UpdateManualBuyQtyWarning()
     end
   end
 
@@ -5598,8 +5702,8 @@ local function BuildMainUI()
     px = px + pr.w + 3
   end
 
-  refs.minProfitInput = H.CreateInputBox(buyFilterBar, 38, 22, tostring(state.db.minProfitSilver or 5))
-  refs.minProfitInput:SetPoint("TOPLEFT", buyFilterBar, "TOPLEFT", px + 3, -4)
+  refs.minProfitInput = H.CreateInputBox(buyFilterBar, 34, 22, tostring(state.db.minProfitSilver or 5))
+  refs.minProfitInput:SetPoint("TOPLEFT", buyFilterBar, "TOPLEFT", px + 2, -4)
   refs.minProfitInput:SetScript("OnEnterPressed", function(self)
     self:ClearFocus()
     local v = tonumber(self:GetText())
@@ -5610,15 +5714,44 @@ local function BuildMainUI()
     end
   end)
   local sUnit = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  sUnit:SetPoint("LEFT", refs.minProfitInput, "RIGHT", 3, 0)
+  sUnit:SetPoint("LEFT", refs.minProfitInput, "RIGHT", 2, 0)
   sUnit:SetText("s")
 
-  local budLbl = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  budLbl:SetPoint("TOPLEFT", buyFilterBar, "TOPLEFT", 418, -9)
-  budLbl:SetText("Бюджет <=")
+  -- ФИКС 2: поле «мин. % маржи» рядом с пресетами (дефолт 12%)
+  local pctLbl = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  pctLbl:SetPoint("LEFT", sUnit, "RIGHT", 8, 0)
+  pctLbl:SetText("Маржа>=")
 
-  refs.maxBudgetInput = H.CreateInputBox(buyFilterBar, 40, 22, tostring(state.db.maxBudgetGold or 10))
-  refs.maxBudgetInput:SetPoint("LEFT", budLbl, "RIGHT", 4, 0)
+  refs.minMarginPctInput = H.CreateInputBox(buyFilterBar, 30, 22, tostring(state.db.minProfitPct ~= nil and state.db.minProfitPct or 12))
+  refs.minMarginPctInput:SetPoint("LEFT", pctLbl, "RIGHT", 3, 0)
+  refs.minMarginPctInput:SetScript("OnEnterPressed", function(self)
+    self:ClearFocus()
+    local v = tonumber(self:GetText())
+    if v and v >= 0 then
+      state.db.minProfitPct = math.min(95, math.floor(v + 0.5))
+      self:SetText(tostring(state.db.minProfitPct))
+      H.RebuildDealsAndRefresh()
+    end
+  end)
+  refs.minMarginPctInput:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Минимальный % чистой маржи (дефолт: 12%)", 0.0, 0.9, 1.0)
+    GameTooltip:AddLine("Защищает от дорогих товаров (1g+), где +3s дают буфер всего 1–3%:", 0.9, 0.9, 0.9)
+    GameTooltip:AddLine("такие стены проседают быстрее, чем успеваешь добежать до почты!", 1.0, 0.75, 0.35)
+    GameTooltip:AddLine("0 = отключить проверку % (только серебро).", 0.7, 0.8, 0.9)
+    GameTooltip:Show()
+  end)
+  refs.minMarginPctInput:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  local pctUnit = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  pctUnit:SetPoint("LEFT", refs.minMarginPctInput, "RIGHT", 2, 0)
+  pctUnit:SetText("%")
+
+  local budLbl = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  budLbl:SetPoint("LEFT", pctUnit, "RIGHT", 10, 0)
+  budLbl:SetText("Бюджет<=")
+
+  refs.maxBudgetInput = H.CreateInputBox(buyFilterBar, 36, 22, tostring(state.db.maxBudgetGold or 10))
+  refs.maxBudgetInput:SetPoint("LEFT", budLbl, "RIGHT", 3, 0)
   refs.maxBudgetInput:SetScript("OnEnterPressed", function(self)
     self:ClearFocus()
     local v = tonumber(self:GetText())
@@ -5628,15 +5761,15 @@ local function BuildMainUI()
     end
   end)
   local gUnit = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  gUnit:SetPoint("LEFT", refs.maxBudgetInput, "RIGHT", 4, 0)
-  gUnit:SetText("g (0=все)")
+  gUnit:SetPoint("LEFT", refs.maxBudgetInput, "RIGHT", 2, 0)
+  gUnit:SetText("g")
 
   local qtyLbl = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  qtyLbl:SetPoint("TOPLEFT", buyFilterBar, "TOPLEFT", 582, -9)
-  qtyLbl:SetText("Макс. шт:")
+  qtyLbl:SetPoint("LEFT", gUnit, "RIGHT", 8, 0)
+  qtyLbl:SetText("Макс:")
 
-  refs.maxQtyInput = H.CreateInputBox(buyFilterBar, 38, 22, tostring(state.db.maxBuyQty or 40))
-  refs.maxQtyInput:SetPoint("LEFT", qtyLbl, "RIGHT", 4, 0)
+  refs.maxQtyInput = H.CreateInputBox(buyFilterBar, 34, 22, tostring(state.db.maxBuyQty or 40))
+  refs.maxQtyInput:SetPoint("LEFT", qtyLbl, "RIGHT", 3, 0)
   refs.maxQtyInput:SetScript("OnEnterPressed", function(self)
     self:ClearFocus()
     local v = tonumber(self:GetText())
@@ -5709,6 +5842,10 @@ local function BuildMainUI()
     -- Сначала применим введённые числа из полей, даже если игрок не нажал Enter
     local mp = tonumber(refs.minProfitInput:GetText())
     if mp and mp >= 0 then state.db.minProfitSilver = mp end
+    if refs.minMarginPctInput then
+      local mpct = tonumber(refs.minMarginPctInput:GetText())
+      if mpct and mpct >= 0 then state.db.minProfitPct = math.min(95, math.floor(mpct + 0.5)) end
+    end
     local mb = tonumber(refs.maxBudgetInput:GetText())
     if mb and mb >= 0 then state.db.maxBudgetGold = mb end
     local mq = tonumber(refs.maxQtyInput:GetText())
@@ -7264,12 +7401,37 @@ local function BuildMainUI()
   refs.buyHdr = buyHdr
   refs.buyVariantBtns = {}
 
+  -- ФИКС 1: Предупреждение над полем «Кол-во» при съедании уровней / низкой марже + кнопка возврата
+  refs.buyWarnText = buyBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  refs.buyWarnText:SetPoint("TOPLEFT", buyBox, "TOPLEFT", 8, -22)
+  refs.buyWarnText:SetPoint("TOPRIGHT", buyBox, "TOPRIGHT", -8, -22)
+  refs.buyWarnText:SetJustifyH("LEFT")
+  refs.buyWarnText:SetWordWrap(true)
+  refs.buyWarnText:Hide()
+
+  refs.buyRestoreSafeBtn = H.CreateFlatButton(buyBox, 214, 20, "Вернуть безопасное кол-во", 0.44, 0.30, 0.06)
+  refs.buyRestoreSafeBtn:SetPoint("TOPLEFT", buyBox, "TOPLEFT", 8, -52)
+  refs.buyRestoreSafeBtn:Hide()
+  refs.buyRestoreSafeBtn:SetScript("OnClick", function(self)
+    local sq = self._safeQty or 1
+    if refs.buyQtyInput then
+      refs.buyQtyInput:SetText(tostring(sq))
+      refs.buyQtyInput:ClearFocus()
+    end
+    H.UpdateManualBuyQtyWarning()
+    H.SetActionMsg(string.format("Возвращено безопасное количество: %d шт.", sq), 0.25, 0.95, 0.55)
+  end)
+
   local bqLbl = buyBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  refs.buyQtyLbl = bqLbl
   bqLbl:SetPoint("TOPLEFT", 8, -32)
   bqLbl:SetText("Кол-во:")
 
   refs.buyQtyInput = H.CreateInputBox(buyBox, 44, 24, "0")
   refs.buyQtyInput:SetPoint("LEFT", bqLbl, "RIGHT", 4, 0)
+  refs.buyQtyInput:SetScript("OnTextChanged", function()
+    H.UpdateManualBuyQtyWarning()
+  end)
 
   refs.startBuyBtn = H.CreateFlatButton(buyBox, 168, 26, "1. Купить", 0.08, 0.45, 0.30)
   refs.startBuyBtn:SetPoint("LEFT", refs.buyQtyInput, "RIGHT", 8, 0)
@@ -7293,6 +7455,10 @@ local function BuildMainUI()
       H.SetActionMsg("Введи количество больше 0!", 1.0, 0.4, 0.4)
       return
     end
+
+    -- ФИКС 1: Проверяем реальную среднюю цену и маржу по живым уровням стакана перед StartCommoditiesPurchase
+    -- (кнопку НЕ блокируем — только показываем жёлтое предупреждение и кнопку возврата, игрок решает сам!)
+    H.UpdateManualBuyQtyWarning()
 
     -- Оценим стоимость сделки для проверок дисциплины G2/G3/G4/G5/G7
     H.EnsureCatalogMaps()
