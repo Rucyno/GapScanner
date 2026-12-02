@@ -111,7 +111,9 @@ function NS.Analyzer.AnalyzeOrderBook(levels, cfg)
   end
 
   local minProfitCopper = (cfg and cfg.minProfitCopper) or 500      -- по умолчанию 5s
-  local minProfitPct    = (cfg and cfg.minProfitPct ~= nil) and cfg.minProfitPct or 0.12 -- ФИКС 2: мин. % маржи (дефолт 12%)
+  local minProfitPctRaw = (cfg and cfg.minProfitPct ~= nil) and cfg.minProfitPct or 10 -- запас по марже % (дефолт 10%)
+  local minProfitPctNum = (minProfitPctRaw > 1) and minProfitPctRaw or (minProfitPctRaw * 100)
+  if minProfitPctNum < 0 then minProfitPctNum = 0 end
   local maxBudgetCopper = (cfg and cfg.maxBudgetCopper) or 100000   -- по умолчанию 10g (0 = без лимита)
   local maxBuyQty       = (cfg and cfg.maxBuyQty) or 40             -- по умолчанию до 40 шт за раз
   local refPrice        = (cfg and cfg.refPrice) or 0               -- ориентировочная рыночная цена товара
@@ -234,10 +236,13 @@ function NS.Analyzer.AnalyzeOrderBook(levels, cfg)
             -- Поправка на риск сгоревшего депозита (если передана функция расчёта депозита)
             local depRisk = (calcDepositFn and calcDepositFn(buyQty)) or 0
             local safeProfit = totalProfit - math.floor(baseFailProb * depRisk)
-            -- ФИКС 2: процентный порог маржи = totalProfit / (sellPrice * buyQty * 0.95)
-            local marginPct = (totalNetRevenue > 0) and (totalProfit / totalNetRevenue) or 0
+            -- Запас по марже: на дешёвых работает minProfitCopper (2s), на дорогих — minProfitPct% от цены продажи после 5% комиссии
+            local netSell = sellPrice * 0.95
+            local required = math.max(minProfitCopper, math.floor(netSell * minProfitPctNum / 100))
+            local marginPct = (netSell > 0) and (profitPerUnit / netSell) or 0
+            local marginPctInt = math.floor(marginPct * 100 + 0.5)
 
-            if totalProfit > 0 and profitPerUnit >= minProfitCopper and marginPct >= minProfitPct and (not autoLimit or safeProfit > 0) then
+            if totalProfit > 0 and profitPerUnit >= required and (not autoLimit or safeProfit > 0) then
               local roiPct = totalCost > 0 and math.floor((totalProfit / totalCost) * 100 + 0.5) or 0
               local candidate = {
                 buyQty = buyQty,
@@ -251,6 +256,8 @@ function NS.Analyzer.AnalyzeOrderBook(levels, cfg)
                 profitPerUnit = profitPerUnit,
                 totalProfit = totalProfit,
                 marginPct = marginPct,
+                marginPctInt = marginPctInt,
+                requiredProfitPerUnit = required,
                 safeProfit = safeProfit,
                 depRisk = depRisk,
                 safeCap = safeCap,

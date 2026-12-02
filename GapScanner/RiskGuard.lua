@@ -357,7 +357,7 @@ function RG.ComputeFrozenStock(db, host, fifoState)
   return {
     totalCopper = totalCopper,
     limitCopper = limitCopper,
-    isUnloadMode = (totalCopper > limitCopper),
+    isUnloadMode = false, -- Режим разгрузки и блокировки отключены: только статистика!
     items = items,
     unloadSpentToday = unloadSpent,
     unloadLimitToday = unloadLimit,
@@ -444,30 +444,43 @@ function RG.CheckBuyAllowed(db, itemID, costCopper, qty, itemMeta, contextMode, 
   return true, nil, nil, fs, frozen, dStop
 end
 
--- ==================== G6: АНТИ-CHURN (ОТМЕНА ЛОТА) ====================
+-- ==================== ВОЗРАСТ ЛОТА (БЕЗ БЛОКИРОВОК!) ====================
 
-function RG.CanCancelLot(lot, minMarketPrice, db)
+function RG.GetLotAgeHours(lot, db)
   if not lot or lot.status ~= 0 then
-    return false, "Лот уже продан или неактивен.", 0
+    return 0
   end
   local now = time()
   local ageHours = nil
 
-  -- 1. Точное время выставления из нашей записи
+  -- 1. Точное время выставления из нашей записи (или по любому из сгруппированных auctionID)
   local postedAt = lot.postedAt
-  if (not postedAt) and db and db.lotPostTimes and lot.auctionID then
-    postedAt = db.lotPostTimes[lot.auctionID]
+  if (not postedAt) and db and db.lotPostTimes then
+    if lot.auctionID and db.lotPostTimes[lot.auctionID] then
+      postedAt = db.lotPostTimes[lot.auctionID]
+    elseif lot.auctionIDs then
+      for _, aid in ipairs(lot.auctionIDs) do
+        local ts = db.lotPostTimes[aid]
+        if ts and (not postedAt or ts < postedAt) then
+          postedAt = ts
+        end
+      end
+    end
   end
   if postedAt and postedAt > 0 and now >= postedAt then
     ageHours = (now - postedAt) / 3600.0
   end
 
-  -- 2. Оценка возраста по оставшемуся времени (timeLeftSeconds)
+  -- 2. Оценка возраста по оставшемуся времени (timeLeftSeconds / expiresAt)
   if ageHours == nil then
-    local rem = tonumber(lot.timeLeftSeconds)
+    local rem = nil
+    if lot.expiresAt and lot.expiresAt > 0 then
+      rem = math.max(0, lot.expiresAt - now)
+    else
+      rem = tonumber(lot.timeLeftSeconds)
+    end
     if rem and rem > 0 then
       if rem <= 7200 then
-        -- 2-часовой лот (или конец 8ч/24ч) -> если выставлялся на 2ч, возраст < 2ч
         local inferredDur = (lot.durationSec and lot.durationSec > 0) and lot.durationSec or 7200
         ageHours = math.max(0, (inferredDur - rem) / 3600.0)
       elseif rem <= 28800 then
@@ -480,163 +493,34 @@ function RG.CanCancelLot(lot, minMarketPrice, db)
     end
   end
 
-  local myPrice = tonumber(lot.price) or 0
-  local minP = tonumber(minMarketPrice) or 0
-  local overMarket = (minP > 0) and (myPrice > math.floor(minP * 1.15 + 0.5)) or false
-
-  if ageHours >= 6.0 and overMarket then
-    return true, string.format("Можно снять: возраст %.1fч (>=6ч) и цена > +15%% от рынка.", ageHours), ageHours
-  end
-
-  local detail
-  if ageHours < 6.0 then
-    detail = string.format("Возраст лота ~%.1fч (нужно >6ч) — отмена сожжёт депозит, жди или выкупи хвост!", ageHours)
-  else
-    detail = "Твоя цена в пределах +15% от минимума рынка — отмена сожжёт депозит, жди или выкупи хвост!"
-  end
-  return false, "Отмена сожжёт депозит — жди или выкупи хвост.\n" .. detail, ageHours
+  return ageHours or 0
 end
 
--- ==================== G7: МОДАЛКА ПОДТВЕРЖДЕНИЯ ПОКУПКИ ====================
+-- Отмена лота всегда разрешена (никаких блокировок: только подсказка возраста!)
+function RG.CanCancelLot(lot, minMarketPrice, db)
+  if not lot or lot.status ~= 0 then
+    return false, "Лот уже продан или неактивен.", 0
+  end
+  local ageHours = RG.GetLotAgeHours(lot, db)
+  return true, string.format("Возраст лота: %.1fч. Можно снять в любой момент.", ageHours), ageHours
+end
+
+-- ==================== МОДАЛКИ ПОДТВЕРЖДЕНИЯ ОТКЛЮЧЕНЫ ====================
 
 local buyModal = nil
 
 function RG.OpenBuyConfirmModal(info, db, onConfirm)
-  if not buyModal then
-    buyModal = CreateFrame("Frame", "GapScannerBuyConfirmModal", UIParent, "BackdropTemplate")
-    buyModal:SetSize(410, 260)
-    buyModal:SetPoint("CENTER")
-    buyModal:SetFrameStrata("FULLSCREEN_DIALOG")
-    buyModal:SetBackdrop(BACKDROP_MODAL)
-    buyModal:SetBackdropColor(0.05, 0.08, 0.12, 0.98)
-    buyModal:SetBackdropBorderColor(0.0, 0.85, 1.0, 1.0)
-    buyModal:EnableMouse(true)
-    buyModal:SetMovable(true)
-    buyModal:RegisterForDrag("LeftButton")
-    buyModal:SetScript("OnDragStart", buyModal.StartMoving)
-    buyModal:SetScript("OnDragStop", buyModal.StopMovingOrSizing)
-    buyModal:Hide()
-
-    buyModal.title = buyModal:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    buyModal.title:SetPoint("TOPLEFT", 14, -12)
-    buyModal.title:SetText("|cff00e5ffПодтверждение покупки|r")
-
-    buyModal.body = buyModal:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    buyModal.body:SetPoint("TOPLEFT", 14, -40)
-    buyModal.body:SetPoint("TOPRIGHT", -14, -40)
-    buyModal.body:SetJustifyH("LEFT")
-    buyModal.body:SetSpacing(4)
-
-    buyModal.skipCb = CreateFrame("CheckButton", nil, buyModal, "UICheckButtonTemplate")
-    buyModal.skipCb:SetSize(22, 22)
-    buyModal.skipCb:SetPoint("BOTTOMLEFT", 12, 48)
-    buyModal.skipLbl = buyModal.skipCb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    buyModal.skipLbl:SetPoint("LEFT", buyModal.skipCb, "RIGHT", 4, 0)
-    buyModal.skipLbl:SetText("Не показывать для ящиков (деп 1c)")
-
-    buyModal.okBtn = makeBtn(buyModal, 180, 30, "Подтвердить покупку", 0.08, 0.48, 0.30)
-    buyModal.okBtn:SetPoint("BOTTOMLEFT", 14, 12)
-
-    buyModal.cancelBtn = makeBtn(buyModal, 110, 30, "Отмена", 0.36, 0.14, 0.16)
-    buyModal.cancelBtn:SetPoint("BOTTOMRIGHT", -14, 12)
-    buyModal.cancelBtn:SetScript("OnClick", function() buyModal:Hide() end)
+  -- Модальное подтверждение покупки отключено: игрок сам управляет сделками
+  if onConfirm then
+    onConfirm()
   end
-
-  local cash = (GetMoney and GetMoney()) or 1
-  local cost = tonumber(info.cost) or 0
-  local cashPct = math.min(100, math.floor((cost / math.max(1, cash)) * 100 + 0.5))
-  local frozenBefore = tonumber(info.frozenBefore) or 0
-  local frozenAfter = frozenBefore + cost
-  local freezeLimit = tonumber(info.freezeLimit) or 300000
-  local frozenPct = math.floor((frozenAfter / math.max(1, freezeLimit)) * 100 + 0.5)
-  local dep = tonumber(info.deposit) or 0
-  local durLabel = info.durLabel or "8ч"
-
-  local lines = {
-    string.format("Товар: |cffffffff%s|r  (%d шт на |cffffd100%s|r)", info.name or "?", info.qty or 1, fmtPlain(cost)),
-    string.format("Доля от налички: |cff38bdf8%d%%|r (налички: %s)", cashPct, fmtPlain(cash)),
-    string.format("Заморозка после покупки: |cfffbbf24%s|r -> |cffffffff%s|r (%d%% от лимита %s)",
-      fmtPlain(frozenBefore), fmtPlain(frozenAfter), frozenPct, fmtPlain(freezeLimit)),
-    string.format("Депозит на %s (%d шт): |cffcbd5e1%s|r", durLabel, info.qty or 1, fmtPlain(dep)),
-  }
-  if (info.loss3d or 0) > 0 then
-    table.insert(lines, string.format("|cffff6b6bУбыток по этому товару за 3д: -%s!|r", fmtPlain(info.loss3d)))
-  end
-  if (info.lastStockAgeH or 0) > 0 then
-    table.insert(lines, string.format("|cfffbbf24Возраст открытого стока этого товара: %.1fч|r", info.lastStockAgeH))
-  end
-
-  buyModal.body:SetText(table.concat(lines, "\n"))
-  buyModal.skipCb:SetChecked(db and db.skipBuyConfirmCrates and true or false)
-  buyModal.skipCb:SetScript("OnClick", function(self)
-    if db then db.skipBuyConfirmCrates = self:GetChecked() and true or false end
-  end)
-  buyModal.okBtn:SetScript("OnClick", function()
-    buyModal:Hide()
-    if onConfirm then onConfirm() end
-  end)
-  buyModal:Show()
 end
 
--- ==================== G4: ДВОЙНОЕ ПОДТВЕРЖДЕНИЕ ОБХОДА ДНЕВНОГО СТОПА ====================
-
-local bypassModal = nil
-
 function RG.OpenDailyStopBypassModal(db, dailyStats, onBypassed)
-  if not bypassModal then
-    bypassModal = CreateFrame("Frame", "GapScannerDailyStopModal", UIParent, "BackdropTemplate")
-    bypassModal:SetSize(440, 210)
-    bypassModal:SetPoint("CENTER")
-    bypassModal:SetFrameStrata("FULLSCREEN_DIALOG")
-    bypassModal:SetBackdrop(BACKDROP_MODAL)
-    bypassModal:SetBackdropColor(0.10, 0.04, 0.05, 0.98)
-    bypassModal:SetBackdropBorderColor(1.0, 0.30, 0.30, 1.0)
-    bypassModal:EnableMouse(true)
-    bypassModal:Hide()
-
-    bypassModal.title = bypassModal:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    bypassModal.title:SetPoint("TOPLEFT", 14, -12)
-    bypassModal.title:SetText("|cffff4d4dДНЕВНОЙ СТОП-ЛОСС АКТИВЕН|r")
-
-    bypassModal.body = bypassModal:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    bypassModal.body:SetPoint("TOPLEFT", 14, -40)
-    bypassModal.body:SetPoint("TOPRIGHT", -14, -40)
-    bypassModal.body:SetJustifyH("LEFT")
-    bypassModal.body:SetSpacing(3)
-
-    bypassModal.cb = CreateFrame("CheckButton", nil, bypassModal, "UICheckButtonTemplate")
-    bypassModal.cb:SetSize(22, 22)
-    bypassModal.cb:SetPoint("BOTTOMLEFT", 12, 54)
-    bypassModal.cbLbl = bypassModal.cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    bypassModal.cbLbl:SetPoint("LEFT", bypassModal.cb, "RIGHT", 4, 0)
-    bypassModal.cbLbl:SetText("|cffffd100Шаг 1: подтверждаю ручной обход лимита на сегодня|r")
-
-    bypassModal.okBtn = makeBtn(bypassModal, 310, 28, "Я осознаю, что нарушаю дневной лимит убытков", 0.55, 0.14, 0.14)
-    bypassModal.okBtn:SetPoint("BOTTOMLEFT", 14, 14)
-
-    bypassModal.cancelBtn = makeBtn(bypassModal, 94, 28, "Закрыть", 0.16, 0.22, 0.30)
-    bypassModal.cancelBtn:SetPoint("BOTTOMRIGHT", -14, 14)
-    bypassModal.cancelBtn:SetScript("OnClick", function() bypassModal:Hide() end)
+  -- Дневной стоп-лосс отключён: покупка никогда не блокируется
+  if onBypassed then
+    onBypassed()
   end
-
-  local ds = dailyStats or RG.ComputeFIFOState(db).daily
-  local lim = (db and tonumber(db.dailyStopLossGold)) or 3
-  bypassModal.body:SetText(string.format(
-    "Сегодняшний итог: |cffff6b6b%s|r (лимит остановки: -%dg).\nПокупки заблокированы во всех вкладках до 04:00, чтобы защитить твой банк от тильта.\nЕсли всё же хочешь снять блок — поставь галочку и нажми кнопку ниже:",
-    fmtSigned(ds.realPnl), lim
-  ))
-  bypassModal.cb:SetChecked(false)
-  bypassModal.okBtn:Disable()
-  bypassModal.cb:SetScript("OnClick", function(self)
-    if self:GetChecked() then bypassModal.okBtn:Enable() else bypassModal.okBtn:Disable() end
-  end)
-  bypassModal.okBtn:SetScript("OnClick", function()
-    if not bypassModal.cb:GetChecked() then return end
-    if db then db.dailyStopBypassDay = ds.dayKey end
-    bypassModal:Hide()
-    if onBypassed then onBypassed() end
-  end)
-  bypassModal:Show()
 end
 
 -- ==================== ОКНО НАСТРОЕК ЛИМИТОВ И СТОП-ЛИСТА 48ч ====================
