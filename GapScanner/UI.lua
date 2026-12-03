@@ -35,7 +35,7 @@ local DEFAULT_DB = {
   -- Параметры режима и статистики (старые GapScannerDB загружаются без сброса!)
   freezeLimitGold = 30,
   dailyStopLossGold = 3,
-  scalpIntervalSec = 15,
+  scalpIntervalSec = 0,      -- Мин. пауза между товарами в «Скальпинге» (0..5с, 0 = макс. скорость по троттлингу)
   watchlistMax = 25,
   sellDurationAuto = true,   -- Авто-срок: vendor=0 (1c) -> 24ч; остальные -> 8ч (кнопки 2ч/8ч/24ч всегда ручные)
   showAdvanced = false,
@@ -53,7 +53,7 @@ local DEFAULT_DB = {
   winHeight = 666,    -- Высота рабочей области окна
   colWidths = nil,    -- Ручные / автоподстроенные ширины столбцов (как в Excel)
   sellDuration = 2,   -- 1 = 2ч, 2 = 8ч, 3 = 24ч (точные сроки WoW Forever!)
-  sniperInterval = 15,-- Интервал цикла «Скальпинг» по списку (5..60 сек)
+  sniperInterval = 0, -- Мин. пауза между товарами в «Скальпинге» (0..5 сек, 0 = макс. скорость)
   autoAddBoughtToSniper = false, -- не засорять «Скальпинг» случайными разовыми покупками
   autoFeedScalpFromScan = true,  -- после полного скана собирать лучшие дырки в «Скальпинг»
   watchlist = {},     -- [itemID] = { name, addedAt, buys, cat, source } — список «Скальпинг»
@@ -102,6 +102,12 @@ local state = {
   userTouchedDuration = false, -- A4: ставится true, если игрок сам переключил 2ч/8ч/24ч в эту сессию
   sniperRunning = false,       -- B2: активен ли режим «Снайпер» по вотчлисту
   sniperIdx = 0,
+  sniperBusy = false,
+  sniperBusySince = 0,
+  sniperLastDone = 0,
+  sniperLapStart = 0,
+  sniperLastLapSec = nil,
+  sniperUnloadSkipped = 0,
   sniperTicker = nil,
   sniperFlashTicker = nil,
   isAHOpen = false,
@@ -248,7 +254,14 @@ function H.EnsureDB()
   if GapScannerDB.autoFeedScalpFromScan == nil then GapScannerDB.autoFeedScalpFromScan = true end
   if GapScannerDB.freezeLimitGold == nil then GapScannerDB.freezeLimitGold = 30 end
   if GapScannerDB.dailyStopLossGold == nil then GapScannerDB.dailyStopLossGold = 3 end
-  if GapScannerDB.scalpIntervalSec == nil then GapScannerDB.scalpIntervalSec = GapScannerDB.sniperInterval or 15 end
+  if GapScannerDB.scalpIntervalSec == nil then GapScannerDB.scalpIntervalSec = 0 end
+  if not GapScannerDB.scalpFastLapMigrated then
+    GapScannerDB.scalpFastLapMigrated = true
+    if (tonumber(GapScannerDB.scalpIntervalSec) or 0) >= 5 then
+      GapScannerDB.scalpIntervalSec = 0
+      GapScannerDB.sniperInterval = 0
+    end
+  end
   if GapScannerDB.watchlistMax == nil then GapScannerDB.watchlistMax = 25 end
   if GapScannerDB.sellDurationAuto == nil then GapScannerDB.sellDurationAuto = true end
   if GapScannerDB.showAdvanced == nil then GapScannerDB.showAdvanced = false end
@@ -2086,6 +2099,26 @@ function H.RebuildDealsAndRefresh()
       local liveDeal, rej = nil, nil
       if lvls and #lvls >= 2 then
         liveDeal, rej = NS.Analyzer.AnalyzeOrderBook(lvls, H.BuildItemAnalyzeConfig(it, cfg, false))
+        if (not liveDeal) and (not rej) and lvls[1] and lvls[2] and (not lvls[1].isOwner) and (lvls[1].price or 0) > 0 then
+          local net2 = math.floor((lvls[2].price or 0) * 0.95)
+          local rawProf = net2 - lvls[1].price
+          if rawProf > 0 then
+            local reqPct = math.floor((lvls[2].price or 0) * 0.95 * (cfg.minProfitPct or 10) / 100)
+            local req = math.max(cfg.minProfitCopper or 200, reqPct)
+            local minW = ((lvls[2].price or 0) >= 10000) and (cfg.minWallQtyRich or 3) or (cfg.minWallQty or 5)
+            local cost1 = (lvls[1].qty or 1) * lvls[1].price
+            if (lvls[2].qty or 0) < minW then
+              rej = { code = "WALL", reason = string.format("тонкая стена (%d шт < %d шт)", lvls[2].qty or 0, minW) }
+            elseif rawProf < req then
+              local mPct = (net2 > 0) and math.floor((rawProf / net2) * 100 + 0.5) or 0
+              rej = { code = "MARGIN", reason = string.format("плюс +%s (запас %d%%) < порога %s / %d%%", NS.FormatMoneyPlain(rawProf), mPct, NS.FormatMoneyPlain(req), cfg.minProfitPct or 10) }
+            elseif (cfg.maxBudgetCopper or 0) > 0 and cost1 > cfg.maxBudgetCopper then
+              rej = { code = "BUDGET", reason = string.format("выкуп %s > бюджета %s", NS.FormatMoneyPlain(cost1), NS.FormatMoneyPlain(cfg.maxBudgetCopper)) }
+            else
+              rej = { code = "FILTER", reason = "не прошла по лимиту шт / авто-лимиту / анти-троллю" }
+            end
+          end
+        end
       end
       if rej then
         state.rejectedGaps[iid] = rej
@@ -3164,7 +3197,7 @@ function UI.RefreshDealList()
                   )
                 end
               end
-              -- G1/G5: Показываем причину отклонения якорем входа или стоп-листом прямо в тултипе строки
+              -- Показываем причину отклонения дырки прямо в тултипе строки (особенно полезно в «Скальпинге»!)
               local rejReason = self.deal.rejectReason
               if not rejReason and state.rejectedGaps and self.deal.item and self.deal.item.id then
                 local rg = state.rejectedGaps[self.deal.item.id]
@@ -3172,7 +3205,11 @@ function UI.RefreshDealList()
               end
               if rejReason and rejReason ~= "" then
                 GameTooltip:AddLine(" ")
-                GameTooltip:AddLine("Ограничение v0.4: " .. tostring(rejReason), 1.0, 0.45, 0.35, true)
+                if self.deal.isSniperRow then
+                  GameTooltip:AddLine("Дырка есть, но отклонена: " .. tostring(rejReason), 1.0, 0.72, 0.25, true)
+                else
+                  GameTooltip:AddLine("Отклонено фильтром: " .. tostring(rejReason), 1.0, 0.72, 0.25, true)
+                end
               end
               GameTooltip:Show()
             end
@@ -5583,10 +5620,18 @@ local function BuildMainUI()
     end
     if refs.sniperAutoBtn then
       if state.sniperRunning then
-        refs.sniperAutoBtn:SetText("Стоп Авто")
+        if state.sniperLastLapSec then
+          refs.sniperAutoBtn:SetText(string.format("Стоп (круг %dс)", state.sniperLastLapSec))
+        else
+          refs.sniperAutoBtn:SetText("Стоп Авто")
+        end
         refs.sniperAutoBtn:SetBackdropColor(0.65, 0.18, 0.18, 1.0)
       else
-        refs.sniperAutoBtn:SetText(string.format("Авто (%dс)", state.db.sniperInterval or 15))
+        if state.sniperLastLapSec then
+          refs.sniperAutoBtn:SetText(string.format("Авто (круг %dс)", state.sniperLastLapSec))
+        else
+          refs.sniperAutoBtn:SetText("Авто")
+        end
         refs.sniperAutoBtn:SetBackdropColor(0.46, 0.30, 0.06, 1.0)
       end
     end
@@ -5598,13 +5643,14 @@ local function BuildMainUI()
 
   local function StopSniper(silent)
     state.sniperRunning = false
+    state.sniperBusy = false
     if state.sniperTicker then
       state.sniperTicker:Cancel()
       state.sniperTicker = nil
     end
     UpdateSniperBtnVisual()
     if not silent then
-      H.SetStatus("Режим «Снайпер» остановлен.", 1.0, 0.82, 0.35)
+      H.SetStatus("Режим «Скальпинг» остановлен.", 1.0, 0.82, 0.35)
     end
   end
   refs.stopSniperFn = StopSniper
@@ -5616,6 +5662,15 @@ local function BuildMainUI()
       return
     end
     if state.pendingPurchase then return end
+    local nowT = (GetTime and GetTime()) or time()
+    -- Страховка от зависания коллбэка ScanSingle (> 3 сек)
+    if state.sniperBusy and (nowT - (state.sniperBusySince or 0)) > 3 then
+      state.sniperBusy = false
+    end
+    if state.sniperBusy then return end
+    -- scalpIntervalSec = минимальная пауза между товарами (0..5с, дефолт 0)
+    local minGap = math.max(0, math.min(5, tonumber(state.db.scalpIntervalSec) or 0))
+    if (nowT - (state.sniperLastDone or 0)) < minGap then return end
     if C_AuctionHouse and C_AuctionHouse.IsThrottledMessageSystemReady then
       local okReady, isReady = pcall(C_AuctionHouse.IsThrottledMessageSystemReady)
       if okReady and isReady == false then
@@ -5623,25 +5678,53 @@ local function BuildMainUI()
       end
     end
     H.EnsureCatalogMaps()
+    -- Очередь по реальным покупкам (NS.Sniper.GetOrderedIds), с fallback на сортировку по id
+    local ordered = (NS.Sniper and NS.Sniper.GetOrderedIds) and NS.Sniper.GetOrderedIds(state.db) or {}
     local ids = {}
-    for iid, on in pairs(state.db.watchlist or {}) do
-      if on and type(iid) == "number" and iid > 0 then
-        local stopped = NS.RiskGuard and NS.RiskGuard.IsStopped and NS.RiskGuard.IsStopped(state.db, iid)
-        if not stopped then
-          table.insert(ids, iid)
-        end
+    for _, iid in ipairs(ordered) do
+      local stopped = NS.RiskGuard and NS.RiskGuard.IsStopped and NS.RiskGuard.IsStopped(state.db, iid)
+      if not stopped then
+        table.insert(ids, iid)
       end
     end
     if #ids == 0 then
+      for iid, on in pairs(state.db.watchlist or {}) do
+        if on and type(iid) == "number" and iid > 0 then
+          local stopped = NS.RiskGuard and NS.RiskGuard.IsStopped and NS.RiskGuard.IsStopped(state.db, iid)
+          if not stopped then
+            table.insert(ids, iid)
+          end
+        end
+      end
+      table.sort(ids)
+    end
+    if #ids == 0 then
       StopSniper(true)
-      H.SetStatus("Вотчлист пуст (или все лоты в стоп-листе) — добавь товары в «Скальпинг»!", 1.0, 0.78, 0.30)
+      H.SetStatus("Вотчлист пуст — добавь товары в «Скальпинг»!", 1.0, 0.78, 0.30)
       return
     end
-    table.sort(ids)
     state.sniperIdx = (state.sniperIdx % #ids) + 1
-    local iid = ids[state.sniperIdx]
+    -- Замер фактического времени полного круга между проходами idx == 1
+    if state.sniperIdx == 1 then
+      if (state.sniperLapStart or 0) > 0 and (state.sniperLapTicks or 0) > 0 then
+        state.sniperLastLapSec = math.max(1, math.floor((nowT - state.sniperLapStart) + 0.5))
+        state.sniperLapStart = nowT
+        state.sniperUnloadSkipped = 0
+        UpdateSniperBtnVisual()
+      else
+        state.sniperLapStart = nowT
+      end
+    end
+    state.sniperLapTicks = (state.sniperLapTicks or 0) + 1
+    local curIdx = state.sniperIdx
+    local curTotal = #ids
+    local iid = ids[curIdx]
     local it = (idToItemCache and idToItemCache[iid]) or { id = iid, name = (idToNameCache and idToNameCache[iid]) or ("Предмет #" .. iid), cat = "crates" }
+    state.sniperBusy = true
+    state.sniperBusySince = nowT
     NS.Scanner.ScanSingle(it, function(item, levels)
+      state.sniperBusy = false
+      state.sniperLastDone = (GetTime and GetTime()) or time()
       if not state.sniperRunning then return end
       state.scannedData[item.id] = { item = item, levels = levels }
       H.RecordPriceHistory(item.id, levels)
@@ -5654,14 +5737,21 @@ local function BuildMainUI()
       end
       local isUnload = state.lastFrozenInfo and state.lastFrozenInfo.isUnloadMode
       local unloadOk = (not isUnload) or ((tonumber(item.rate) or 0) >= 60)
+      if deal and not unloadOk then
+        state.sniperUnloadSkipped = (state.sniperUnloadSkipped or 0) + 1
+      end
+      local lapSec = state.sniperLastLapSec or math.max(1, math.floor((((GetTime and GetTime()) or time()) - (state.sniperLapStart or nowT)) + 0.5))
+      local unloadNote = ((state.sniperUnloadSkipped or 0) > 0)
+        and string.format(" • пропущено по фильтру разгрузки: %d", state.sniperUnloadSkipped)
+        or ""
       if deal and unloadOk and deal.profitPerUnit >= cfg.minProfitCopper then
         if PlaySound then
           pcall(PlaySound, (SOUNDKIT and SOUNDKIT.AUCTION_WINDOW_OPEN) or 5274, "Master")
         end
         FlashToggleButton()
         H.SetStatus(string.format(
-          "СКАЛЬПИНГ ПОЙМАЛ: %s — купить %d шт (+%s/шт, +%s итого)!",
-          item.name, deal.buyQty, NS.FormatMoneyPlain(deal.profitPerUnit), NS.FormatMoneyPlain(deal.totalProfit)
+          "СКАЛЬПИНГ ПОЙМАЛ (круг %dс • %d/%d): %s — купить %d шт (+%s/шт, +%s итого)!%s",
+          lapSec, curIdx, curTotal, item.name, deal.buyQty, NS.FormatMoneyPlain(deal.profitPerUnit), NS.FormatMoneyPlain(deal.totalProfit), unloadNote
         ), 0.25, 1.0, 0.55)
         if state.viewMode == "gaps" or state.viewMode == "sniper" then
           H.RebuildDealsAndRefresh()
@@ -5670,8 +5760,7 @@ local function BuildMainUI()
         if state.viewMode == "sniper" then
           H.RebuildDealsAndRefresh()
         end
-        local iv = state.db.scalpIntervalSec or state.db.sniperInterval or 15
-        H.SetStatus(string.format("Скальпинг [%d/%d]: %s — пока пусто (след. через %dс)", state.sniperIdx, #ids, item.name, iv), 0.85, 0.78, 0.45)
+        H.SetStatus(string.format("Скальпинг: круг %dс • %d/%d • %s — пока пусто%s", lapSec, curIdx, curTotal, item.name, unloadNote), 0.85, 0.78, 0.45)
       end
     end)
   end
@@ -5685,19 +5774,28 @@ local function BuildMainUI()
       H.SetStatus("Добавь товары в вотчлист (звёздочка или «Живой ТОП-25»), затем запускай!", 1.0, 0.78, 0.30)
       return
     end
-    local sec = tonumber(state.db.scalpIntervalSec) or tonumber(state.db.sniperInterval) or 15
-    sec = math.max(5, math.min(60, math.floor(sec)))
+    local sec = tonumber(state.db.scalpIntervalSec)
+    if sec == nil then sec = 0 end
+    sec = math.max(0, math.min(5, math.floor(sec)))
     state.db.scalpIntervalSec = sec
     state.db.sniperInterval = sec
     if refs.sniperSecInput then refs.sniperSecInput:SetText(tostring(sec)) end
+    if refs.sniperSec2 then refs.sniperSec2:SetText(tostring(sec)) end
 
     StopSniper(true)
     state.sniperRunning = true
+    state.sniperBusy = false
+    state.sniperBusySince = 0
+    state.sniperLastDone = 0
+    state.sniperIdx = 0
+    state.sniperLapStart = 0
+    state.sniperLapTicks = 0
+    state.sniperUnloadSkipped = 0
     UpdateSniperBtnVisual()
-    H.SetStatus(string.format("Скальпинг запущен (%d товаров, интервал %dс) — пауза при покупке с авторезюмом!", CountWatchlist(), sec), 1.0, 0.85, 0.25)
+    H.SetStatus(string.format("Скальпинг запущен (%d товаров, мин. пауза %dс) — пауза при покупке с авторезюмом!", CountWatchlist(), sec), 1.0, 0.85, 0.25)
     SniperTick()
     if C_Timer and C_Timer.NewTicker then
-      state.sniperTicker = C_Timer.NewTicker(sec, SniperTick)
+      state.sniperTicker = C_Timer.NewTicker(0.25, SniperTick)
     end
   end
 
@@ -6902,7 +7000,7 @@ local function BuildMainUI()
     H.StartSniperBatchScan()
   end)
 
-  refs.sniperAutoBtn = H.CreateFlatButton(sniperTopBar, 96, 26, "Авто (15с)", 0.46, 0.30, 0.06)
+  refs.sniperAutoBtn = H.CreateFlatButton(sniperTopBar, 118, 26, "Авто", 0.46, 0.30, 0.06)
   refs.sniperAutoBtn:SetPoint("LEFT", refs.sniperScanAllBtn, "RIGHT", 8, 0)
   refs.sniperAutoBtn:SetScript("OnClick", function()
     if state.sniperRunning then
@@ -6912,13 +7010,14 @@ local function BuildMainUI()
     end
   end)
 
-  local sniperSec2 = H.CreateInputBox(sniperTopBar, 30, 24, tostring(state.db.scalpIntervalSec or state.db.sniperInterval or 15))
+  local sniperSec2 = H.CreateInputBox(sniperTopBar, 30, 24, tostring(state.db.scalpIntervalSec ~= nil and state.db.scalpIntervalSec or 0))
+  refs.sniperSec2 = sniperSec2
   sniperSec2:SetPoint("LEFT", refs.sniperAutoBtn, "RIGHT", 4, 0)
   sniperSec2:SetScript("OnEnterPressed", function(self)
     self:ClearFocus()
     local v = tonumber(self:GetText())
     if v then
-      local cl = math.max(5, math.min(60, math.floor(v)))
+      local cl = math.max(0, math.min(5, math.floor(v)))
       state.db.scalpIntervalSec = cl
       state.db.sniperInterval = cl
       self:SetText(tostring(cl))
@@ -6926,6 +7025,14 @@ local function BuildMainUI()
       UpdateSniperBtnVisual()
     end
   end)
+  sniperSec2:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Минимальная пауза между товарами (0–5с)", 1.0, 0.85, 0.25)
+    GameTooltip:AddLine("0 = максимальная скорость (полный круг по 24 товарам за ~12–25с).", 0.9, 0.9, 0.9)
+    GameTooltip:AddLine("Троттлинг WoW соблюдается автоматически!", 0.35, 0.95, 0.60)
+    GameTooltip:Show()
+  end)
+  sniperSec2:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   local autoFeedCb = CreateFrame("CheckButton", nil, sniperTopBar, "UICheckButtonTemplate")
   refs.autoFeedScalpCb = autoFeedCb
@@ -7106,7 +7213,7 @@ local function BuildMainUI()
       H.SetStatus("Вкладка «Скупка» — основной широкий скан! Жми «Сканировать» (или «Спокойный режим» в шапке).", 0.3, 0.85, 1.0)
       H.RebuildDealsAndRefresh()
     elseif mode == "sniper" then
-      H.SetStatus("Вкладка «Скальпинг»: жми «Скан списка» или «Авто (15с)» — тихий круговой мониторинг «Проверенных»!", 1.0, 0.85, 0.25)
+      H.SetStatus("Вкладка «Скальпинг»: жми «Скан списка» или «Авто» — быстрый круговой мониторинг (~12–25с на круг)!", 1.0, 0.85, 0.25)
       H.RebuildDealsAndRefresh()
     elseif mode == "bag" then
       state.sortKey = "profit"
