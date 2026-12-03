@@ -107,7 +107,8 @@ local state = {
   sniperLastDone = 0,
   sniperLapStart = 0,
   sniperLastLapSec = nil,
-  sniperUnloadSkipped = 0,
+  sniperLapDeals = {},
+  sniperLapRejects = {},
   sniperTicker = nil,
   sniperFlashTicker = nil,
   isAHOpen = false,
@@ -1318,11 +1319,52 @@ function H.BuildItemAnalyzeConfig(item, baseCfg, forceNoAutoLimit)
     refPrice = H.GetEffectiveRefPrice(item),
     spd = (item and item.spd) or 0,
     rate = (item and item.rate) or 0,
+    cat = (item and item.cat) or nil,
     inBag = inBag,
     ownSaleStats = ownStats,
     ignoreEntryAnchor = true,
     calcDepositFn = function(q) return H.CalcDepositSafe(itemID, dur, q) end,
   }
+end
+
+-- Привязываем фолбэк активных лотов для Analyzer.BuildLevelsFromAH (2.1 REVISED)
+if NS.Analyzer then
+  NS.Analyzer.GetOwnedLotsFn = function()
+    return state.ownedLots
+  end
+end
+
+-- Итог круга «Скальпинга»: число сделок, число отказов и ТОП-2 причины отказов
+function H.FormatSniperLapSummary()
+  local dealCnt = 0
+  for _, v in pairs(state.sniperLapDeals or {}) do
+    if v then dealCnt = dealCnt + 1 end
+  end
+  local rejCnt = 0
+  local byReason = {}
+  for _, shortTxt in pairs(state.sniperLapRejects or {}) do
+    if shortTxt and shortTxt ~= "" then
+      rejCnt = rejCnt + 1
+      byReason[shortTxt] = (byReason[shortTxt] or 0) + 1
+    end
+  end
+  local sorted = {}
+  for k, cnt in pairs(byReason) do
+    table.insert(sorted, { k = k, c = cnt })
+  end
+  table.sort(sorted, function(a, b)
+    if a.c ~= b.c then return a.c > b.c end
+    return a.k < b.k
+  end)
+  local topStr = ""
+  if #sorted > 0 then
+    local parts = {}
+    for i = 1, math.min(2, #sorted) do
+      table.insert(parts, string.format("%s %d", sorted[i].k, sorted[i].c))
+    end
+    topStr = " (топ: " .. table.concat(parts, ", ") .. ")"
+  end
+  return dealCnt, rejCnt, topStr
 end
 
 function H.SetStatus(text, r, g, b)
@@ -2097,40 +2139,13 @@ function H.RebuildDealsAndRefresh()
       local lvls = scanned and scanned.levels
       local minP = (lvls and lvls[1] and lvls[1].price) or H.GetEffectiveRefPrice(it) or 0
       local liveDeal, rej = nil, nil
-      if lvls and #lvls >= 2 then
+      if lvls and #lvls >= 1 then
         liveDeal, rej = NS.Analyzer.AnalyzeOrderBook(lvls, H.BuildItemAnalyzeConfig(it, cfg, false))
-        if (not liveDeal) and (not rej) and lvls[1] and lvls[2] and (not lvls[1].isOwner) and (lvls[1].price or 0) > 0 then
-          local net2 = math.floor((lvls[2].price or 0) * 0.95)
-          local rawProf = net2 - lvls[1].price
-          if rawProf > 0 then
-            local reqPct = math.floor((lvls[2].price or 0) * 0.95 * (cfg.minProfitPct or 10) / 100)
-            local req = math.max(cfg.minProfitCopper or 200, reqPct)
-            local minW = ((lvls[2].price or 0) >= 10000) and (cfg.minWallQtyRich or 3) or (cfg.minWallQty or 5)
-            local cost1 = (lvls[1].qty or 1) * lvls[1].price
-            if (lvls[2].qty or 0) < minW then
-              rej = { code = "WALL", reason = string.format("тонкая стена (%d шт < %d шт)", lvls[2].qty or 0, minW) }
-            elseif rawProf < req then
-              local mPct = (net2 > 0) and math.floor((rawProf / net2) * 100 + 0.5) or 0
-              rej = { code = "MARGIN", reason = string.format("плюс +%s (запас %d%%) < порога %s / %d%%", NS.FormatMoneyPlain(rawProf), mPct, NS.FormatMoneyPlain(req), cfg.minProfitPct or 10) }
-            elseif (cfg.maxBudgetCopper or 0) > 0 and cost1 > cfg.maxBudgetCopper then
-              rej = { code = "BUDGET", reason = string.format("выкуп %s > бюджета %s", NS.FormatMoneyPlain(cost1), NS.FormatMoneyPlain(cfg.maxBudgetCopper)) }
-            else
-              rej = { code = "FILTER", reason = "не прошла по лимиту шт / авто-лимиту / анти-троллю" }
-            end
-          end
-        end
       end
       if rej then
         state.rejectedGaps[iid] = rej
       else
         state.rejectedGaps[iid] = nil
-      end
-      -- G3: в строгом Режиме разгрузки в Скальпинге пропускаем только rate >= 60 и сделку <= 2g
-      if liveDeal and isUnload and state.db and state.db.softMode == false then
-        if ((it.rate or 0) > 0 and (it.rate or 0) < 60) or (liveDeal.totalCost or 0) > 20000 then
-          state.rejectedGaps[iid] = { code = "UNLOAD", reason = "Режим разгрузки: нужна сделка <= 2g и выкуп >= 60%." }
-          liveDeal = nil
-        end
       end
       if liveDeal then hitsCount = hitsCount + 1 end
       local buysCnt = (type(rec) == "table" and rec.buys) or 0
@@ -2144,6 +2159,8 @@ function H.RebuildDealsAndRefresh()
         totalProfit = (liveDeal and liveDeal.totalProfit) or 0,
         liveDeal = liveDeal,
         rejectReason = rej and rej.reason or nil,
+        rejectShort = rej and rej.short or nil,
+        rejectCode = rej and rej.code or nil,
         steps = liveDeal and liveDeal.steps or nil,
         hasLiveLevels = (lvls and #lvls > 0) and true or false,
         isSniperRow = true,
@@ -3197,7 +3214,7 @@ function UI.RefreshDealList()
                   )
                 end
               end
-              -- Показываем причину отклонения дырки прямо в тултипе строки (особенно полезно в «Скальпинге»!)
+              -- Показываем причину отклонения дырки прямо в тултипе строки (и пометку медленного rate < 60 в «Скальпинге»)
               local rejReason = self.deal.rejectReason
               if not rejReason and state.rejectedGaps and self.deal.item and self.deal.item.id then
                 local rg = state.rejectedGaps[self.deal.item.id]
@@ -3206,9 +3223,15 @@ function UI.RefreshDealList()
               if rejReason and rejReason ~= "" then
                 GameTooltip:AddLine(" ")
                 if self.deal.isSniperRow then
-                  GameTooltip:AddLine("Дырка есть, но отклонена: " .. tostring(rejReason), 1.0, 0.72, 0.25, true)
+                  GameTooltip:AddLine("Причина отказа: " .. tostring(rejReason), 1.0, 0.72, 0.25, true)
                 else
                   GameTooltip:AddLine("Отклонено фильтром: " .. tostring(rejReason), 1.0, 0.72, 0.25, true)
+                end
+              end
+              if self.deal.isSniperRow and self.deal.item then
+                local rVal = tonumber(self.deal.item.rate) or 0
+                if rVal > 0 and rVal < 60 then
+                  GameTooltip:AddLine(string.format("rate %d%% — медленный (в очереди ниже быстрых)", rVal), 1.0, 0.82, 0.30)
                 end
               end
               GameTooltip:Show()
@@ -3399,8 +3422,22 @@ function UI.RefreshDealList()
               row.wallText:SetText("|cff94a3b8нет|r")
               row.costText:SetText("|cff94a3b8—|r")
               row.profText:SetText("|cff94a3b8—|r")
-              local bTag = (deal.buysCount and deal.buysCount > 0) and string.format("|cff94a3b8купл:%d|r", deal.buysCount) or "|cff94a3b8тихо|r"
-              row.totalText:SetText(bTag)
+              local rShort = deal.rejectShort or (state.rejectedGaps and state.rejectedGaps[deal.item.id] and state.rejectedGaps[deal.item.id].short)
+              local rCode = deal.rejectCode or (state.rejectedGaps and state.rejectedGaps[deal.item.id] and state.rejectedGaps[deal.item.id].code)
+              if rShort and rShort ~= "" then
+                local clr = "|cff94a3b8"
+                if rCode == "OWNER_FIRST" or rCode == "OWNER_IN_BUY" then
+                  clr = "|cff38bdf8"
+                elseif rCode == "AUTOLIMIT" or rCode == "FIRST_TOO_BIG" or rCode == "QTY_LIMIT" then
+                  clr = "|cfffbbf24"
+                elseif rCode == "MARGIN" or rCode == "BUDGET" or rCode == "SAFE_PROFIT" then
+                  clr = "|cffff8a65"
+                end
+                row.totalText:SetText(clr .. rShort .. "|r")
+              else
+                local bTag = (deal.buysCount and deal.buysCount > 0) and string.format("|cff94a3b8купл:%d|r", deal.buysCount) or "|cff94a3b8тихо|r"
+                row.totalText:SetText(bTag)
+              end
             else
               row.qtyText:SetText("|cff64748b—|r")
               row.wallText:SetText("|cff64748b…|r")
@@ -5678,26 +5715,38 @@ local function BuildMainUI()
       end
     end
     H.EnsureCatalogMaps()
-    -- Очередь по реальным покупкам (NS.Sniper.GetOrderedIds), с fallback на сортировку по id
+    -- Очередь по реальным покупкам (NS.Sniper.GetOrderedIds), медленные (rate < 60) идут после быстрых (п.3)
     local ordered = (NS.Sniper and NS.Sniper.GetOrderedIds) and NS.Sniper.GetOrderedIds(state.db) or {}
-    local ids = {}
-    for _, iid in ipairs(ordered) do
+    local fastIds, slowIds = {}, {}
+    local function PushIdBySpeed(iid)
       local stopped = NS.RiskGuard and NS.RiskGuard.IsStopped and NS.RiskGuard.IsStopped(state.db, iid)
-      if not stopped then
-        table.insert(ids, iid)
+      if stopped then return end
+      local meta = idToItemCache and idToItemCache[iid]
+      local rVal = (meta and tonumber(meta.rate)) or 0
+      if rVal > 0 and rVal < 60 then
+        table.insert(slowIds, iid)
+      else
+        table.insert(fastIds, iid)
       end
     end
-    if #ids == 0 then
+    for _, iid in ipairs(ordered) do
+      PushIdBySpeed(iid)
+    end
+    if (#fastIds + #slowIds) == 0 then
+      local fb = {}
       for iid, on in pairs(state.db.watchlist or {}) do
         if on and type(iid) == "number" and iid > 0 then
-          local stopped = NS.RiskGuard and NS.RiskGuard.IsStopped and NS.RiskGuard.IsStopped(state.db, iid)
-          if not stopped then
-            table.insert(ids, iid)
-          end
+          table.insert(fb, iid)
         end
       end
-      table.sort(ids)
+      table.sort(fb)
+      for _, iid in ipairs(fb) do
+        PushIdBySpeed(iid)
+      end
     end
+    local ids = {}
+    for _, iid in ipairs(fastIds) do table.insert(ids, iid) end
+    for _, iid in ipairs(slowIds) do table.insert(ids, iid) end
     if #ids == 0 then
       StopSniper(true)
       H.SetStatus("Вотчлист пуст — добавь товары в «Скальпинг»!", 1.0, 0.78, 0.30)
@@ -5709,7 +5758,8 @@ local function BuildMainUI()
       if (state.sniperLapStart or 0) > 0 and (state.sniperLapTicks or 0) > 0 then
         state.sniperLastLapSec = math.max(1, math.floor((nowT - state.sniperLapStart) + 0.5))
         state.sniperLapStart = nowT
-        state.sniperUnloadSkipped = 0
+        wipe(state.sniperLapDeals)
+        wipe(state.sniperLapRejects)
         UpdateSniperBtnVisual()
       else
         state.sniperLapStart = nowT
@@ -5735,32 +5785,34 @@ local function BuildMainUI()
       else
         state.rejectedGaps[item.id] = nil
       end
-      local isUnload = state.lastFrozenInfo and state.lastFrozenInfo.isUnloadMode
-      local unloadOk = (not isUnload) or ((tonumber(item.rate) or 0) >= 60)
-      if deal and not unloadOk then
-        state.sniperUnloadSkipped = (state.sniperUnloadSkipped or 0) + 1
-      end
       local lapSec = state.sniperLastLapSec or math.max(1, math.floor((((GetTime and GetTime()) or time()) - (state.sniperLapStart or nowT)) + 0.5))
-      local unloadNote = ((state.sniperUnloadSkipped or 0) > 0)
-        and string.format(" • пропущено по фильтру разгрузки: %d", state.sniperUnloadSkipped)
-        or ""
-      if deal and unloadOk and deal.profitPerUnit >= cfg.minProfitCopper then
+      if deal and deal.profitPerUnit >= cfg.minProfitCopper then
+        state.sniperLapDeals[item.id] = true
+        state.sniperLapRejects[item.id] = nil
+        local dCnt, rCnt, topStr = H.FormatSniperLapSummary()
         if PlaySound then
           pcall(PlaySound, (SOUNDKIT and SOUNDKIT.AUCTION_WINDOW_OPEN) or 5274, "Master")
         end
         FlashToggleButton()
         H.SetStatus(string.format(
-          "СКАЛЬПИНГ ПОЙМАЛ (круг %dс • %d/%d): %s — купить %d шт (+%s/шт, +%s итого)!%s",
-          lapSec, curIdx, curTotal, item.name, deal.buyQty, NS.FormatMoneyPlain(deal.profitPerUnit), NS.FormatMoneyPlain(deal.totalProfit), unloadNote
+          "СКАЛЬП ПОЙМАЛ: %s (+%s/шт, +%s) • круг %dс • %d/%d • сделок %d • отказов %d%s",
+          item.name, NS.FormatMoneyPlain(deal.profitPerUnit), NS.FormatMoneyPlain(deal.totalProfit),
+          lapSec, curIdx, curTotal, dCnt, rCnt, topStr
         ), 0.25, 1.0, 0.55)
         if state.viewMode == "gaps" or state.viewMode == "sniper" then
           H.RebuildDealsAndRefresh()
         end
       else
+        state.sniperLapDeals[item.id] = nil
+        state.sniperLapRejects[item.id] = (rej and rej.short) or "нет дырки"
+        local dCnt, rCnt, topStr = H.FormatSniperLapSummary()
         if state.viewMode == "sniper" then
           H.RebuildDealsAndRefresh()
         end
-        H.SetStatus(string.format("Скальпинг: круг %dс • %d/%d • %s — пока пусто%s", lapSec, curIdx, curTotal, item.name, unloadNote), 0.85, 0.78, 0.45)
+        H.SetStatus(string.format(
+          "круг %dс • %d/%d • сделок %d • отказов %d%s",
+          lapSec, curIdx, curTotal, dCnt, rCnt, topStr
+        ), 0.85, 0.78, 0.45)
       end
     end)
   end
@@ -5790,7 +5842,8 @@ local function BuildMainUI()
     state.sniperIdx = 0
     state.sniperLapStart = 0
     state.sniperLapTicks = 0
-    state.sniperUnloadSkipped = 0
+    wipe(state.sniperLapDeals)
+    wipe(state.sniperLapRejects)
     UpdateSniperBtnVisual()
     H.SetStatus(string.format("Скальпинг запущен (%d товаров, мин. пауза %dс) — пауза при покупке с авторезюмом!", CountWatchlist(), sec), 1.0, 0.85, 0.25)
     SniperTick()
