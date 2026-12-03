@@ -2177,14 +2177,6 @@ function Profs.Build(parent, hostCallbacks)
     local mat = pState.selectedMat
     local isOpen = pState.host and pState.host.isAHOpen and pState.host.isAHOpen()
     if not mat or mat.vendor or not isOpen then return end
-    -- G4: Дневной стоп-лосс (-3g) блокирует покупки во всех вкладках
-    if NS.RiskGuard and NS.RiskGuard.CheckDailyStop then
-      local ds = NS.RiskGuard.CheckDailyStop(GapScannerDB)
-      if ds and ds.blocked then
-        SetProfMsg("ДНЕВНОЙ СТОП-ЛОСС: покупки заблокированы до 04:00!", 1.0, 0.30, 0.30)
-        return
-      end
-    end
     local qty = math.floor(tonumber(qInp:GetText()) or 0)
     if qty <= 0 then
       SetProfMsg("Введи количество больше 0!", 1.0, 0.4, 0.4)
