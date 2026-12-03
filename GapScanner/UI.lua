@@ -1358,11 +1358,6 @@ function H.UpdateManualBuyQtyWarning()
     refs.buyBox:SetBackdropBorderColor(0.15, 0.45, 0.35, 0.9)
     refs.buyQtyLbl:ClearAllPoints()
     refs.buyQtyLbl:SetPoint("TOPLEFT", refs.buyBox, "TOPLEFT", 8, -32)
-    if refs.sellBox and state.viewMode ~= "bag" and state.viewMode ~= "stats" and state.viewMode ~= "active" then
-      refs.sellBox:ClearAllPoints()
-      refs.sellBox:SetPoint("TOPLEFT", refs.rightPanel, "TOPLEFT", 8, -318)
-      refs.sellBox:SetPoint("TOPRIGHT", refs.rightPanel, "TOPRIGHT", -8, -318)
-    end
   end
 
   local itemID = state.selectedItemID
@@ -1411,7 +1406,9 @@ function H.UpdateManualBuyQtyWarning()
 
   local netSell = sellPrice * 0.95
   local realMarginPct = (netSell > 0) and ((netSell - realAvg) / netSell) or -1
-  local minPct = math.max(0.12, (cfg and cfg.minProfitPct) or 0.12)
+  local cfgPctRaw = (cfg and cfg.minProfitPct ~= nil) and cfg.minProfitPct or 10
+  local cfgPctFrac = (cfgPctRaw > 1) and (cfgPctRaw / 100.0) or cfgPctRaw
+  local minPct = math.max(0.10, cfgPctFrac)
   local avgSpiked = (realAvg > firstPrice * 1.25)
   local lowMargin = (realMarginPct < minPct)
 
@@ -1425,15 +1422,10 @@ function H.UpdateManualBuyQtyWarning()
     refs.buyRestoreSafeBtn._safeQty = tailQty
     refs.buyRestoreSafeBtn:SetText(string.format("Вернуть безопасное кол-во (%d)", tailQty))
     refs.buyRestoreSafeBtn:Show()
-    refs.buyBox:SetHeight(112)
+    refs.buyBox:SetHeight(104)
     refs.buyBox:SetBackdropBorderColor(1.0, 0.78, 0.20, 1.0)
     refs.buyQtyLbl:ClearAllPoints()
-    refs.buyQtyLbl:SetPoint("TOPLEFT", refs.buyBox, "TOPLEFT", 8, -84)
-    if refs.sellBox then
-      refs.sellBox:ClearAllPoints()
-      refs.sellBox:SetPoint("TOPLEFT", refs.rightPanel, "TOPLEFT", 8, -370)
-      refs.sellBox:SetPoint("TOPRIGHT", refs.rightPanel, "TOPRIGHT", -8, -370)
-    end
+    refs.buyQtyLbl:SetPoint("TOPLEFT", refs.buyBox, "TOPLEFT", 8, -76)
     return { risky = true, levelsEaten = levelsEaten, realAvg = realAvg, realMarginPct = realMarginPct, tailQty = tailQty }
   else
     HideWarn()
@@ -4008,9 +4000,14 @@ function UI.RefreshRightPanel()
       refs.sellBox:Hide()
     else
       refs.sellBox:ClearAllPoints()
-      local sellY = inBag and -252 or -318
-      refs.sellBox:SetPoint("TOPLEFT", refs.rightPanel, "TOPLEFT", 8, sellY)
-      refs.sellBox:SetPoint("TOPRIGHT", refs.rightPanel, "TOPRIGHT", -8, sellY)
+      if inBag then
+        refs.sellBox:SetPoint("TOPLEFT", refs.rightPanel, "TOPLEFT", 8, -252)
+        refs.sellBox:SetPoint("TOPRIGHT", refs.rightPanel, "TOPRIGHT", -8, -252)
+      else
+        -- Привязываем строго к низу buyBox, чтобы sellBox НИКОГДА не наезжал на ПОКУПКУ!
+        refs.sellBox:SetPoint("TOPLEFT", refs.buyBox, "BOTTOMLEFT", 0, -6)
+        refs.sellBox:SetPoint("TOPRIGHT", refs.buyBox, "BOTTOMRIGHT", 0, -6)
+      end
       refs.sellBox:Show()
     end
   end
@@ -7521,14 +7518,14 @@ local function BuildMainUI()
 
   -- ФИКС 1: Предупреждение над полем «Кол-во» при съедании уровней / низкой марже + кнопка возврата
   refs.buyWarnText = buyBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  refs.buyWarnText:SetPoint("TOPLEFT", buyBox, "TOPLEFT", 8, -22)
-  refs.buyWarnText:SetPoint("TOPRIGHT", buyBox, "TOPRIGHT", -8, -22)
+  refs.buyWarnText:SetPoint("TOPLEFT", buyBox, "TOPLEFT", 8, -20)
+  refs.buyWarnText:SetPoint("TOPRIGHT", buyBox, "TOPRIGHT", -8, -20)
   refs.buyWarnText:SetJustifyH("LEFT")
   refs.buyWarnText:SetWordWrap(true)
   refs.buyWarnText:Hide()
 
   refs.buyRestoreSafeBtn = H.CreateFlatButton(buyBox, 214, 20, "Вернуть безопасное кол-во", 0.44, 0.30, 0.06)
-  refs.buyRestoreSafeBtn:SetPoint("TOPLEFT", buyBox, "TOPLEFT", 8, -52)
+  refs.buyRestoreSafeBtn:SetPoint("TOPLEFT", buyBox, "TOPLEFT", 8, -48)
   refs.buyRestoreSafeBtn:Hide()
   refs.buyRestoreSafeBtn:SetScript("OnClick", function(self)
     local sq = self._safeQty or 1
@@ -7642,12 +7639,12 @@ local function BuildMainUI()
   refs.cancelBuyBtn:Hide()
   refs.cancelBuyBtn:SetScript("OnClick", function() H.CancelPendingPurchase(false) end)
 
-  -- Блок ПРОДАЖИ ИЗ СУМКИ (с выбором точного количества пачки: 10 | 20 | Все или вручную!)
+  -- Блок ПРОДАЖИ ИЗ СУМКИ (привязан к низу buyBox — никогда не перекрывается!)
   local sellBox = CreateFrame("Frame", nil, rightPanel, "BackdropTemplate")
   refs.sellBox = sellBox
-  sellBox:SetPoint("TOPLEFT", 8, -340)
-  sellBox:SetPoint("TOPRIGHT", -8, -340)
-  sellBox:SetHeight(108)
+  sellBox:SetPoint("TOPLEFT", buyBox, "BOTTOMLEFT", 0, -6)
+  sellBox:SetPoint("TOPRIGHT", buyBox, "BOTTOMRIGHT", 0, -6)
+  sellBox:SetHeight(106)
   sellBox:SetBackdrop(BACKDROP_MAIN)
   sellBox:SetBackdropColor(0.06, 0.10, 0.16, 0.9)
   sellBox:SetBackdropBorderColor(0.18, 0.38, 0.58, 0.9)
@@ -7887,11 +7884,11 @@ local function BuildMainUI()
     end
   end)
 
-  -- Блок УПРАВЛЕНИЯ ВЫБРАННЫМ ЛОТОМ (только для вкладки «Мои лоты»)
+  -- Блок УПРАВЛЕНИЯ ВЫБРАННЫМ ЛОТОМ (только для вкладки «Мои лоты», привязан к низу buyBox)
   local activeCancelBox = CreateFrame("Frame", nil, rightPanel, "BackdropTemplate")
   refs.activeCancelBox = activeCancelBox
-  activeCancelBox:SetPoint("TOPLEFT", 8, -340)
-  activeCancelBox:SetPoint("TOPRIGHT", -8, -340)
+  activeCancelBox:SetPoint("TOPLEFT", buyBox, "BOTTOMLEFT", 0, -6)
+  activeCancelBox:SetPoint("TOPRIGHT", buyBox, "BOTTOMRIGHT", 0, -6)
   activeCancelBox:SetHeight(84)
   activeCancelBox:SetBackdrop(BACKDROP_MAIN)
   activeCancelBox:SetBackdropColor(0.14, 0.10, 0.06, 0.92)
