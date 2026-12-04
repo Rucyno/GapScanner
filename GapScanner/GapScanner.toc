@@ -2,12 +2,13 @@
 ## Title: |cff00e5ffGapScanner|r — Дырки стакана
 ## Notes: Живой сканер разрывов стакана аукциона (с учётом 5% комиссии) для WoW Forever
 ## Author: WOW FOREVER Helper
-## Version: 0.3.0
+## Version: 0.4.0
 ## SavedVariables: GapScannerDB
 
 Catalog.lua
 Analyzer.lua
 Stats.lua
+RiskGuard.lua
 Sniper.lua
 Scanner.lua
 Calculator.lua
