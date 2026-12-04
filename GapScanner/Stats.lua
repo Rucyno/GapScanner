@@ -19,9 +19,16 @@ end
 -- Разделяет продажи на 2 списка:
 --   1) flips — купленные на ауке и перепроданные (честный FIFO + fallback на известную цену покупки)
 --   2) farmed — нафармленные и проданные без покупки
-function Stats.Compute(ledger, periodDays, getKnownBuyPriceFn)
+function Stats.Compute(ledger, periodDays, getKnownBuyPriceFn, customCutoff)
   local now = time()
-  local cutoff = (periodDays and periodDays > 0) and (now - periodDays * 86400) or 0
+  local cutoff = 0
+  if customCutoff and customCutoff > 0 then
+    cutoff = customCutoff
+  elseif periodDays == "today" and NS.RiskGuard and NS.RiskGuard.GetTradingDayStart then
+    cutoff = NS.RiskGuard.GetTradingDayStart(now)
+  elseif type(periodDays) == "number" and periodDays > 0 then
+    cutoff = now - periodDays * 86400
+  end
 
   -- 1. Фильтруем случайные дубли почты из старых версий (одинаковые name+qty+total в окне 3 сек)
   local clean = {}
