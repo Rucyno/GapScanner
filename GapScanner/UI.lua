@@ -2322,6 +2322,7 @@ function H.RebuildDealsAndRefresh()
   end
 
   H.RefreshDisciplineState()
+  if H.UpdateCalmCaption then H.UpdateCalmCaption() end
   H.SortDealsTable()
   H.UpdateHeaderSortVisuals()
   UI.RefreshDealList()
@@ -2340,6 +2341,33 @@ function H.FormatMarginCompact(marginPct)
   local pct = math.floor((tonumber(marginPct) or 0) * 100 + 0.5)
   local clr = (pct >= 10) and "|cff34d399" or "|cfffbbf24"
   return string.format("%s(%d%%)|r", clr, pct), pct
+end
+
+-- Живая строка текущих настроек скана (справа под «Сканировать»)
+function H.UpdateCalmCaption()
+  if not (refs.calmCaption and state.db) then return end
+  local db = state.db
+  local pct = (db.minProfitPct ~= nil) and tonumber(db.minProfitPct) or 10
+  local bud = tonumber(db.maxBudgetGold) or 5
+  local qty = tonumber(db.maxBuyQty) or 25
+  local isCalmCats = db.categories
+    and db.categories.crates and db.categories.ore and db.categories.consumables
+    and db.categories.herbs and db.categories.food_buffs
+    and (not db.categories.enchant) and (not db.categories.cloth_leather) and (not db.categories.parts_other)
+  local isCalmPreset = (tonumber(db.minProfitSilver) == 2) and (pct == 10) and (bud == 5) and (qty == 25)
+    and (db.autoLimit ~= false) and (db.onlyHot and true or false) and (db.skipCheap and true or false)
+    and (db.noHighs ~= false) and isCalmCats and (state.gapsChipMode ~= "verified")
+  if isCalmPreset then
+    refs.calmCaption:SetText("|cff34d399Широкий скан • запас 10% • бюджет 5g • до 25 шт|r")
+  else
+    local tag = (state.gapsChipMode == "verified") and "Проверенные" or "Текущий скан"
+    local limNote = (db.autoLimit ~= false) and string.format("до %d шт (авто)", qty) or string.format("до %d шт", qty)
+    local highNote = (db.noHighs ~= false) and "" or " • |cffff8a65Без хаёв ВЫКЛ|r"
+    refs.calmCaption:SetText(string.format(
+      "|cff38bdf8%s|r • запас %d%% • бюджет %sg • %s%s",
+      tag, math.floor(pct + 0.5), tostring(bud), limNote, highNote
+    ))
+  end
 end
 
 -- Кнопка «Спокойный режим» (возврат к лучшему рабочему режиму 29.11 в один клик, без блокировок!)
@@ -2394,6 +2422,7 @@ function H.ApplyCalmMode()
   else
     H.RebuildDealsAndRefresh()
   end
+  if H.UpdateCalmCaption then H.UpdateCalmCaption() end
   local qList = H.BuildSelectedItemList()
   H.SetStatus(string.format(
     "Спокойный режим: Широкий скан (%d товаров) • запас 10%% • бюджет 5g • до 25 шт — жми «Сканировать»!",
@@ -5887,6 +5916,7 @@ local function BuildMainUI()
   skipLbl:SetText("Без мелочи")
   skipCb:SetScript("OnClick", function(self)
     state.db.skipCheap = self:GetChecked() and true or false
+    if H.UpdateCalmCaption then H.UpdateCalmCaption() end
   end)
   skipCb:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_LEFT")
@@ -5945,6 +5975,7 @@ local function BuildMainUI()
       state.db.minProfitSilver = pr.silver
       refs.minProfitInput:SetText(tostring(pr.silver))
       H.UpdatePresetButtonsVisual()
+    if H.UpdateCalmCaption then H.UpdateCalmCaption() end
       H.RebuildDealsAndRefresh()
     end)
     profitPresetBtns[pr.silver] = pbtn
@@ -5953,15 +5984,20 @@ local function BuildMainUI()
 
   refs.minProfitInput = H.CreateInputBox(buyFilterBar, 34, 22, tostring(state.db.minProfitSilver or 5))
   refs.minProfitInput:SetPoint("TOPLEFT", buyFilterBar, "TOPLEFT", px + 2, -4)
-  refs.minProfitInput:SetScript("OnEnterPressed", function(self)
-    self:ClearFocus()
+  local function ApplyMinProfitInput(self)
     local v = tonumber(self:GetText())
-    if v and v >= 0 then
+    if v and v >= 0 and state.db.minProfitSilver ~= v then
       state.db.minProfitSilver = v
       H.UpdatePresetButtonsVisual()
+    if H.UpdateCalmCaption then H.UpdateCalmCaption() end
       H.RebuildDealsAndRefresh()
     end
+  end
+  refs.minProfitInput:SetScript("OnEnterPressed", function(self)
+    self:ClearFocus()
+    ApplyMinProfitInput(self)
   end)
+  refs.minProfitInput:SetScript("OnEditFocusLost", ApplyMinProfitInput)
   local sUnit = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   sUnit:SetPoint("LEFT", refs.minProfitInput, "RIGHT", 2, 0)
   sUnit:SetText("s")
@@ -5973,15 +6009,22 @@ local function BuildMainUI()
 
   refs.minMarginPctInput = H.CreateInputBox(buyFilterBar, 30, 22, tostring(state.db.minProfitPct ~= nil and state.db.minProfitPct or 10))
   refs.minMarginPctInput:SetPoint("LEFT", pctLbl, "RIGHT", 3, 0)
-  refs.minMarginPctInput:SetScript("OnEnterPressed", function(self)
-    self:ClearFocus()
+  local function ApplyMarginPctInput(self)
     local v = tonumber(self:GetText())
     if v and v >= 0 then
-      state.db.minProfitPct = math.min(95, math.floor(v + 0.5))
-      self:SetText(tostring(state.db.minProfitPct))
-      H.RebuildDealsAndRefresh()
+      local cl = math.min(95, math.floor(v + 0.5))
+      self:SetText(tostring(cl))
+      if state.db.minProfitPct ~= cl then
+        state.db.minProfitPct = cl
+        H.RebuildDealsAndRefresh()
+      end
     end
+  end
+  refs.minMarginPctInput:SetScript("OnEnterPressed", function(self)
+    self:ClearFocus()
+    ApplyMarginPctInput(self)
   end)
+  refs.minMarginPctInput:SetScript("OnEditFocusLost", ApplyMarginPctInput)
   refs.minMarginPctInput:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
     GameTooltip:AddLine("Минимальный запас по марже (дефолт: 10%)", 0.0, 0.9, 1.0)
@@ -6002,14 +6045,18 @@ local function BuildMainUI()
 
   refs.maxBudgetInput = H.CreateInputBox(buyFilterBar, 36, 22, tostring(state.db.maxBudgetGold or 10))
   refs.maxBudgetInput:SetPoint("LEFT", budLbl, "RIGHT", 3, 0)
-  refs.maxBudgetInput:SetScript("OnEnterPressed", function(self)
-    self:ClearFocus()
+  local function ApplyMaxBudgetInput(self)
     local v = tonumber(self:GetText())
-    if v and v >= 0 then
+    if v and v >= 0 and state.db.maxBudgetGold ~= v then
       state.db.maxBudgetGold = v
       H.RebuildDealsAndRefresh()
     end
+  end
+  refs.maxBudgetInput:SetScript("OnEnterPressed", function(self)
+    self:ClearFocus()
+    ApplyMaxBudgetInput(self)
   end)
+  refs.maxBudgetInput:SetScript("OnEditFocusLost", ApplyMaxBudgetInput)
   local gUnit = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   gUnit:SetPoint("LEFT", refs.maxBudgetInput, "RIGHT", 2, 0)
   gUnit:SetText("g")
@@ -6020,14 +6067,18 @@ local function BuildMainUI()
 
   refs.maxQtyInput = H.CreateInputBox(buyFilterBar, 34, 22, tostring(state.db.maxBuyQty or 40))
   refs.maxQtyInput:SetPoint("LEFT", qtyLbl, "RIGHT", 3, 0)
-  refs.maxQtyInput:SetScript("OnEnterPressed", function(self)
-    self:ClearFocus()
+  local function ApplyMaxQtyInput(self)
     local v = tonumber(self:GetText())
-    if v and v >= 0 then
+    if v and v >= 0 and state.db.maxBuyQty ~= v then
       state.db.maxBuyQty = v
       H.RebuildDealsAndRefresh()
     end
+  end
+  refs.maxQtyInput:SetScript("OnEnterPressed", function(self)
+    self:ClearFocus()
+    ApplyMaxQtyInput(self)
   end)
+  refs.maxQtyInput:SetScript("OnEditFocusLost", ApplyMaxQtyInput)
 
   local autoLimitCb = CreateFrame("CheckButton", nil, buyFilterBar, "UICheckButtonTemplate")
   refs.autoLimitCb = autoLimitCb
@@ -6101,6 +6152,7 @@ local function BuildMainUI()
     local mq = tonumber(refs.maxQtyInput:GetText())
     if mq and mq >= 0 then state.db.maxBuyQty = mq end
     H.UpdatePresetButtonsVisual()
+    if H.UpdateCalmCaption then H.UpdateCalmCaption() end
 
     if NS.Scanner.IsRunning() then
       NS.Scanner.Stop()
@@ -6651,7 +6703,7 @@ local function BuildMainUI()
   refs.calmCaption = mainFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   refs.calmCaption:SetPoint("TOPRIGHT", mainFrame, "TOPRIGHT", -14, -126)
   refs.calmCaption:SetJustifyH("RIGHT")
-  refs.calmCaption:SetText("|cff34d399Широкий скан • запас 10% • бюджет 5g • до 25 шт|r")
+  H.UpdateCalmCaption()
 
   refs.statusText = mainFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   refs.statusText:SetPoint("TOPLEFT", mainFrame, "TOPLEFT", 14, -126)
@@ -8667,6 +8719,7 @@ SlashCmdList["GAPSCANNER"] = function(msg)
         cb:SetChecked(state.db.categories[ck] and true or false)
       end
       H.UpdatePresetButtonsVisual()
+    if H.UpdateCalmCaption then H.UpdateCalmCaption() end
       H.RebuildDealsAndRefresh()
     end
     print("|cff00e5ff[GapScanner]|r Включён спокойный режим: Ящики+Чары+Задания, профит >= 5s, бюджет <= 3g, макс. 15 шт, Ходовые + Авто-лимит!")
