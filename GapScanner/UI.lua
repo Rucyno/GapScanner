@@ -2148,16 +2148,28 @@ function H.RebuildDealsAndRefresh()
         state.rejectedGaps[iid] = nil
       end
       if liveDeal then hitsCount = hitsCount + 1 end
+      local sAvgBuy = (liveDeal and liveDeal.avgBuy) or (lvls and lvls[1] and lvls[1].price) or 0
+      local sFair, sFairSrc, sOverPct, sIsHigh, sIsLow, sIsWarm = nil, nil, 0, false, false, false
+      if sAvgBuy > 0 then
+        sFair, sFairSrc, sOverPct, sIsHigh, sIsLow, sIsWarm = H.EvalHighsRisk(iid, it, sAvgBuy)
+      end
       local buysCnt = (type(rec) == "table" and rec.buys) or 0
       table.insert(state.deals, {
         item = it,
         buyQty = (liveDeal and liveDeal.buyQty) or 0,
         firstPrice = (liveDeal and liveDeal.firstPrice) or minP,
+        avgBuy = (liveDeal and liveDeal.avgBuy) or nil,
         sellPrice = (liveDeal and liveDeal.sellPrice) or 0,
         totalCost = (liveDeal and liveDeal.profitPerUnit) or 0, -- колонка «+Проф/шт»
         profitPerUnit = (liveDeal and liveDeal.totalProfit) or 0, -- колонка «+Итого»
         totalProfit = (liveDeal and liveDeal.totalProfit) or 0,
         liveDeal = liveDeal,
+        fairPrice = sFair,
+        fairSrc = sFairSrc,
+        overPct = sOverPct,
+        isHigh = sIsHigh,
+        isLow = sIsLow,
+        isWarm = sIsWarm,
         rejectReason = rej and rej.reason or nil,
         rejectShort = rej and rej.short or nil,
         rejectCode = rej and rej.code or nil,
@@ -3241,6 +3253,46 @@ function UI.RefreshDealList()
                     0.75, 0.85, 0.95,
                     mPctInt >= 10 and 0.2 or 1.0, mPctInt >= 10 and 0.95 or 0.82, mPctInt >= 10 and 0.55 or 0.25
                   )
+                end
+              end
+              -- Предупреждение прямо при наведении: не задрана ли цена выше обычной рыночной!
+              if (not self.deal.isOwnedRow) and (not self.deal.isStatRow) and (not self.deal.isBagRow) then
+                local curBuyU = self.deal.avgBuy
+                  or (self.deal.liveDeal and self.deal.liveDeal.avgBuy)
+                  or ((not self.deal.isSniperRow and self.deal.buyQty and self.deal.buyQty > 0 and (self.deal.totalCost or 0) > 0) and math.floor(self.deal.totalCost / self.deal.buyQty + 0.5))
+                  or self.deal.firstPrice
+                  or 0
+                if curBuyU > 0 then
+                  local fairP, fairSrc, overPct, isHigh, isLow, isWarm = H.EvalHighsRisk(self.deal.item.id, self.deal.item, curBuyU)
+                  if fairP and fairP > 0 then
+                    local srcTag = fairSrc and (" • " .. fairSrc) or ""
+                    GameTooltip:AddLine(" ")
+                    if isHigh then
+                      GameTooltip:AddLine(string.format(
+                        "СОМНИТЕЛЬНО! Обычно стоит дешевле: ~%s (+%.0f%%%s)",
+                        NS.FormatMoneyPlain(fairP), overPct, srcTag
+                      ), 1.0, 0.35, 0.30, true)
+                      GameTooltip:AddLine(string.format(
+                        "  Сейчас %s — это пик, цену могут быстро уронить обратно!",
+                        NS.FormatMoneyPlain(curBuyU)
+                      ), 1.0, 0.72, 0.30, true)
+                    elseif isWarm then
+                      GameTooltip:AddLine(string.format(
+                        "Осторожно: дороже обычного (+%.0f%% к ср. %s%s)",
+                        overPct, NS.FormatMoneyPlain(fairP), srcTag
+                      ), 1.0, 0.82, 0.25, true)
+                    elseif isLow then
+                      GameTooltip:AddLine(string.format(
+                        "Выгодная цена: ниже обычной (%.0f%% к ср. %s%s)",
+                        overPct, NS.FormatMoneyPlain(fairP), srcTag
+                      ), 0.25, 0.95, 0.55, true)
+                    else
+                      GameTooltip:AddLine(string.format(
+                        "Обычная цена рынка: ~%s (%s%.0f%%%s — норма)",
+                        NS.FormatMoneyPlain(fairP), (overPct >= 0 and "+" or ""), overPct, srcTag
+                      ), 0.70, 0.82, 0.92, true)
+                    end
+                  end
                 end
               end
               -- Показываем причину отклонения дырки прямо в тултипе строки (и пометку медленного rate < 60 в «Скальпинге»)
