@@ -22,36 +22,53 @@ local BACKDROP_MAIN = {
 }
 
 local DEFAULT_DB = {
-  minProfitSilver = 5,
-  maxBudgetGold = 10,
-  maxBuyQty = 40,
+  minProfitSilver = 2,
+  minProfitPct = 10,  -- Запас по марже % от цены продажи после 5% комиссии (дефолт 10%)
+  maxBudgetGold = 5,
+  maxBuyQty = 25,
   minWallQty = 5,     -- Мин. стена для обычных товаров (< 1g)
   minWallQtyRich = 3, -- Мин. стена для дорогих товаров (>= 1g)
   autoLimit = true,   -- Сбалансированный авто-лимит под спрос (~11% от 8ч оборота + анти-перезакуп)
   skipCheap = true,   -- Пропускать нежизнеспособную мелочь для ускорения скана
-  onlyHot = false,    -- Фильтр «Только ходовые» (spd >= 250 и выкуп >= 40%)
+  onlyHot = true,     -- Фильтр «Только ходовые» (spd >= 250 и выкуп >= 40%, все ящики)
   noHighs = true,     -- Защита «Без хаёв»: умный порог (>+30% по базе 3+ дней/TSM, >+65% если данных мало)
+  -- Параметры режима и статистики (старые GapScannerDB загружаются без сброса!)
+  freezeLimitGold = 30,
+  dailyStopLossGold = 3,
+  scalpIntervalSec = 0,      -- Мин. пауза между товарами в «Скальпинге» (0..5с, 0 = макс. скорость по троттлингу)
+  watchlistMax = 25,
+  sellDurationAuto = true,   -- Авто-срок: vendor=0 (1c) -> 24ч; остальные -> 8ч (кнопки 2ч/8ч/24ч всегда ручные)
+  showAdvanced = false,
+  skipBuyConfirmCrates = false,
+  safeCategories = { crates = true, ore = true, consumables = true, herbs = true, food_buffs = true },
+  stopList = {},
+  stopUnbannedAt = {},
+  lotPostTimes = {},         -- [auctionID] = ts выставления (для колонки «Возраст»)
+  unloadBuyDay = nil,
+  unloadBuyCopper = 0,
+  dailyStopBypassDay = nil,
   autoOpen = true,    -- Автоматически открывать окно GapScanner при открытии аукциона
   uiScale = 1.15,     -- Масштаб всего окна (иконок, шрифтов, кнопок): 0.80 .. 1.50
   winWidth = 1040,    -- Ширина рабочей области окна (тянется правым нижним уголком)
   winHeight = 666,    -- Высота рабочей области окна
   colWidths = nil,    -- Ручные / автоподстроенные ширины столбцов (как в Excel)
   sellDuration = 2,   -- 1 = 2ч, 2 = 8ч, 3 = 24ч (точные сроки WoW Forever!)
-  sniperInterval = 15,-- Интервал цикла «Снайпер» по вотчлисту (5..60 сек)
-  autoAddBoughtToSniper = true, -- автоматически добавлять купленные товары в накопительный список «Снайпера»
-  watchlist = {},     -- [itemID] = { name, addedAt, buys } или true — накопительный список для «Снайпера»
+  sniperInterval = 0, -- Мин. пауза между товарами в «Скальпинге» (0..5 сек, 0 = макс. скорость)
+  autoAddBoughtToSniper = false, -- не засорять «Скальпинг» случайными разовыми покупками
+  autoFeedScalpFromScan = true,  -- после полного скана собирать лучшие дырки в «Скальпинг»
+  watchlist = {},     -- [itemID] = { name, addedAt, buys, cat, source } — список «Скальпинг»
   priceHistory = {},  -- [itemID][dayKey] = { min, p50, n } — локальная история цен (30д + сжатие)
   buyHistory = {},    -- [itemID] = { avgUnit = copper, lastUnit = copper, qty = n, ts = time() }
   vendorBought = {},  -- [itemID] = true — предметы, купленные у NPC-вендоров (не лезут в «Сумку»)
   ledger = {},        -- Журнал сделок (buy/sell/post/dep_loss)
   categories = {
     crates = true,
-    enchant = true,
-    ore = false,
-    herbs = false,
+    enchant = false,
+    ore = true,
+    herbs = true,
     cloth_leather = false,
-    consumables = false,
-    food_buffs = false,
+    consumables = true,
+    food_buffs = true,
     parts_other = false,
   },
 }
@@ -64,7 +81,7 @@ local state = {
   viewMode = "gaps",   -- "gaps" | "bag" | "active" | "demand" | "stats" | "profs"
   sortKey = "smart",   -- "smart" | "name" | "demand" | "qty" | "from" | "wall" | "cost" | "profit" | "total"
   sortDesc = true,
-  statsDays = 1,       -- 1 = 24ч, 7 = 7д, 0 = всё время
+  statsDays = "today", -- "today" = сегодня с 06:00, 1 = 24ч, 7 = 7д, 0 = всё время
   statsSortKey = "demand",
   statsSortDesc = true,
   statsExpanded = { flips = true, farmed = true },
@@ -85,6 +102,13 @@ local state = {
   userTouchedDuration = false, -- A4: ставится true, если игрок сам переключил 2ч/8ч/24ч в эту сессию
   sniperRunning = false,       -- B2: активен ли режим «Снайпер» по вотчлисту
   sniperIdx = 0,
+  sniperBusy = false,
+  sniperBusySince = 0,
+  sniperLastDone = 0,
+  sniperLapStart = 0,
+  sniperLastLapSec = nil,
+  sniperLapDeals = {},
+  sniperLapRejects = {},
   sniperTicker = nil,
   sniperFlashTicker = nil,
   isAHOpen = false,
@@ -169,12 +193,14 @@ end
 
 function H.IsHotItem(it)
   if not it then return false end
+  -- Все 30 ящиков (деп 1c) — всегда в основном широком скане!
+  if it.cat == "crates" then return true end
   local spd = it.spd or 0
   local rate = it.rate or 0
   if spd > 0 then
     return spd >= 250 and rate >= 40
   end
-  return (it.cat == "crates") or ((it.lots or 0) >= 80)
+  return (it.lots or 0) >= 80
 end
 
 function H.FormatDemandCell(it)
@@ -226,18 +252,53 @@ function H.EnsureDB()
   GapScannerDB.watchlist = GapScannerDB.watchlist or {}
   GapScannerDB.priceHistory = GapScannerDB.priceHistory or {}
   if GapScannerDB.noHighs == nil then GapScannerDB.noHighs = true end
+  if GapScannerDB.autoFeedScalpFromScan == nil then GapScannerDB.autoFeedScalpFromScan = true end
+  if GapScannerDB.freezeLimitGold == nil then GapScannerDB.freezeLimitGold = 30 end
+  if GapScannerDB.dailyStopLossGold == nil then GapScannerDB.dailyStopLossGold = 3 end
+  if GapScannerDB.scalpIntervalSec == nil then GapScannerDB.scalpIntervalSec = 0 end
+  if not GapScannerDB.scalpFastLapMigrated then
+    GapScannerDB.scalpFastLapMigrated = true
+    if (tonumber(GapScannerDB.scalpIntervalSec) or 0) >= 5 then
+      GapScannerDB.scalpIntervalSec = 0
+      GapScannerDB.sniperInterval = 0
+    end
+  end
+  if GapScannerDB.watchlistMax == nil then GapScannerDB.watchlistMax = 25 end
+  if GapScannerDB.sellDurationAuto == nil then GapScannerDB.sellDurationAuto = true end
+  if GapScannerDB.showAdvanced == nil then GapScannerDB.showAdvanced = false end
+  if GapScannerDB.skipBuyConfirmCrates == nil then GapScannerDB.skipBuyConfirmCrates = false end
+  GapScannerDB.safeCategories = GapScannerDB.safeCategories or { crates = true, ore = true, consumables = true, herbs = true }
+  GapScannerDB.stopList = GapScannerDB.stopList or {}
+  GapScannerDB.stopUnbannedAt = GapScannerDB.stopUnbannedAt or {}
+  GapScannerDB.lotPostTimes = GapScannerDB.lotPostTimes or {}
 
-  -- Одноразовое применение спокойных настроек (при следующем /reload или релоге; ручные правки потом не затираются!)
-  if not GapScannerDB.calmPresetV03Applied then
+  -- Одноразовая миграция v0.4 «Дисциплина и тишина» (старый ledger/buyHistory НЕ сбрасывается!)
+  if not GapScannerDB.v04DisciplineApplied then
+    GapScannerDB.v04DisciplineApplied = true
+    GapScannerDB.calmScalpV2Applied = true
     GapScannerDB.calmPresetV03Applied = true
-    GapScannerDB.minProfitSilver = 5
-    GapScannerDB.maxBudgetGold = 3
-    GapScannerDB.maxBuyQty = 15
+    GapScannerDB.minProfitSilver = 3
+    GapScannerDB.maxBudgetGold = 5
+    GapScannerDB.maxBuyQty = 25
     GapScannerDB.skipCheap = true
     GapScannerDB.onlyHot = true
     GapScannerDB.autoLimit = true
+    GapScannerDB.noHighs = true
+    GapScannerDB.freezeLimitGold = 30
+    GapScannerDB.dailyStopLossGold = 3
+    GapScannerDB.scalpIntervalSec = 15
+    GapScannerDB.sniperInterval = 15
+    GapScannerDB.watchlistMax = 25
+    GapScannerDB.sellDuration = 2
+    GapScannerDB.sellDurationAuto = true
+    GapScannerDB.autoAddBoughtToSniper = false
+    GapScannerDB.autoFeedScalpFromScan = true
+    GapScannerDB.safeCategories = { crates = true, ore = true, consumables = true, herbs = true }
     for ck in pairs(DEFAULT_DB.categories) do
-      GapScannerDB.categories[ck] = (ck == "crates" or ck == "enchant" or ck == "food_buffs")
+      GapScannerDB.categories[ck] = GapScannerDB.safeCategories[ck] and true or false
+    end
+    if NS.Sniper and NS.Sniper.ApplyGoldenPreset then
+      NS.Sniper.ApplyGoldenPreset(GapScannerDB)
     end
   end
 
@@ -681,8 +742,15 @@ function H.RefreshOwnedAuctionsCache()
   wipe(ownedAuctionsCache)
   wipe(state.ownedLots)
   local SOLD_STATUS = (Enum and Enum.AuctionStatus and Enum.AuctionStatus.Sold) or 1
+  local nowCancelChk = time()
+  state.confirmedCanceledIds = state.confirmedCanceledIds or {}
+  for caid, cts in pairs(state.confirmedCanceledIds) do
+    if (nowCancelChk - (cts or 0)) > 4 then
+      state.confirmedCanceledIds[caid] = nil
+    end
+  end
   for _, info in ipairs(rawList) do
-    if info and info.auctionID and info.itemKey and info.itemKey.itemID then
+    if info and info.auctionID and info.itemKey and info.itemKey.itemID and not state.confirmedCanceledIds[info.auctionID] then
       local iid = info.itemKey.itemID
       local qty = math.max(1, info.quantity or 1)
       local rawAmt = info.buyoutAmount or info.bidAmount or 0
@@ -991,12 +1059,24 @@ end
 local DURATION_LABELS = { [1] = "2ч", [2] = "8ч", [3] = "24ч" }
 
 -- Показывает подробный тултип расчёта прибыли/убытка с учётом цены покупки, 5% комиссии и депозита на выбранный срок
+-- Сколько штук выставлять из сумки (читает поле «Шт» и мягко ограничивает 1..bagCount)
+function H.GetSelectedSellQty(itemID)
+  local id = itemID or state.selectedItemID
+  local bagQty = (id and GetItemCountSafe and GetItemCountSafe(id, false)) or 0
+  if bagQty <= 0 then return 0, 0 end
+  local raw = refs.sellQtyInput and tonumber(refs.sellQtyInput:GetText())
+  if raw and raw >= 1 then
+    return math.min(bagQty, math.floor(raw)), bagQty
+  end
+  return bagQty, bagQty
+end
+
 function H.ShowSellProfitTooltip(ownerFrame, previewDuration)
   local itemID = state.selectedItemID
   if not itemID then return end
 
-  local qty = (GetItemCountSafe and GetItemCountSafe(itemID, false)) or 0
-  local calcQty = qty > 0 and qty or 1
+  local selQty, qty = H.GetSelectedSellQty(itemID)
+  local calcQty = selQty > 0 and selQty or 1
   local rawPrice = (refs.sellPriceInput and refs.sellPriceInput:GetText() or ""):gsub(",", "."):gsub("%s+", "")
   local silverVal = tonumber(rawPrice)
   local sellUnit = (silverVal and silverVal > 0) and math.floor(silverVal * 100 + 0.5) or 0
@@ -1134,17 +1214,90 @@ end
 
 function H.GetCurrentConfig()
   local db = state.db
-  local minProfit = math.max(0, math.floor((tonumber(db.minProfitSilver) or 5) * 100 + 0.5))
-  local maxBudget = math.max(0, math.floor((tonumber(db.maxBudgetGold) or 10) * 10000 + 0.5))
-  local maxQty = math.max(0, math.floor(tonumber(db.maxBuyQty) or 40))
+  local minProfit = math.max(0, math.floor((tonumber(db.minProfitSilver) or 2) * 100 + 0.5))
+  local minPctRaw = (db.minProfitPct ~= nil) and tonumber(db.minProfitPct) or 10
+  local minProfitPct = math.max(0, math.min(95, minPctRaw or 10))
+  local maxBudget = math.max(0, math.floor((tonumber(db.maxBudgetGold) or 5) * 10000 + 0.5))
+  local maxQty = math.max(0, math.floor(tonumber(db.maxBuyQty) or 25))
   return {
     minProfitCopper = minProfit,
+    minProfitPct = minProfitPct,
     maxBudgetCopper = maxBudget,
     maxBuyQty = maxQty,
     autoLimit = (db.autoLimit ~= false),
     minWallQty = math.max(1, math.floor(tonumber(db.minWallQty) or 5)),
     minWallQtyRich = math.max(1, math.floor(tonumber(db.minWallQtyRich) or 3)),
   }
+end
+
+function H.GetRiskHost()
+  H.EnsureCatalogMaps()
+  return {
+    isIgnoredBagItem = function(iid)
+      local nm = idToNameCache and idToNameCache[iid]
+      return H.IsVendorPurchasedItem(iid, nm)
+    end,
+    getOwnedLots = function()
+      return state.ownedAuctions or {}
+    end,
+    getLiveMinPrice = function(iid)
+      local sc = state.scannedData[iid] or state.bagScannedData[iid]
+      if sc and sc.levels and sc.levels[1] and (sc.levels[1].price or 0) > 0 then
+        return sc.levels[1].price
+      end
+      local mt = NS.MarketTrends and NS.MarketTrends.items and NS.MarketTrends.items[iid]
+      if mt and (mt.lp or 0) > 0 then return mt.lp end
+      return 0
+    end,
+    getRefPrice = function(iid)
+      local it = idToItemCache and idToItemCache[iid]
+      return it and H.GetEffectiveRefPrice(it) or 0
+    end,
+    getItemName = function(iid)
+      return (idToNameCache and idToNameCache[iid]) or ("#" .. tostring(iid))
+    end,
+  }
+end
+
+-- Обновляет состояние дисциплины v0.4 (G3 Режим разгрузки, G4 Дневной стоп, G5 Стоп-лист, Блок 4 Карточки)
+function H.RefreshDisciplineState()
+  if not (NS.RiskGuard and state.db) then return nil, nil, nil end
+  local host = H.GetRiskHost()
+  local fs = NS.RiskGuard.ComputeFIFOState(state.db)
+  local frozen = NS.RiskGuard.ComputeFrozenStock(state.db, host, fs)
+  NS.RiskGuard.SyncStopList(state.db, fs, frozen)
+  local dStop = NS.RiskGuard.CheckDailyStop(state.db, fs.daily)
+  state.lastFifoState = fs
+  state.lastFrozenInfo = frozen
+  state.lastDailyStop = dStop
+
+  -- Никаких блокирующих баннеров: кнопка «Сканировать» всегда активна!
+  if refs.scanBtn then refs.scanBtn:Enable() end
+
+  -- Три спокойные информационные карточки во вкладке «Итоги»
+  if refs.digestCard1 and refs.digestCard2 and refs.digestCard3 then
+    refs.digestCard1:SetBackdropBorderColor(0.18, 0.44, 0.56, 0.95)
+    refs.digestCard1.hdr:SetText("|cff38bdf8В ТОВАРАХ СЕЙЧАС (СУМКА + АУК):|r")
+    refs.digestCard1.val:SetText(string.format("|cffffd100%s|r", NS.FormatMoneyPlain(frozen.totalCopper)))
+
+    refs.digestCard2:SetBackdropBorderColor(0.75, 0.48, 0.16, 0.9)
+    refs.digestCard2.hdr:SetText("|cfffbbf24СОЖЖЕНО ДЕПОЗИТОВ СЕГОДНЯ (с 06:00):|r")
+    refs.digestCard2.val:SetText(string.format(
+      "|cffff8a65-%s|r  |cff94a3b8(%d отм./истеч.)|r",
+      NS.FormatMoneyPlain(fs.daily.burnedDeposits or 0), fs.daily.burnedCount or 0
+    ))
+
+    local pnl = fs.daily.realPnl or 0
+    local pnlClr = (pnl >= 0) and "|cff34d399" or "|cffff7849"
+    refs.digestCard3:SetBackdropBorderColor(0.24, 0.52, 0.72, 0.95)
+    refs.digestCard3.hdr:SetText(string.format("|cff38bdf8СДЕЛОК СЕГОДНЯ: %d|r", fs.daily.flipCount or 0))
+    refs.digestCard3.val:SetText(string.format(
+      "Итог дня: %s%s%s|r",
+      pnlClr, (pnl >= 0 and "+" or "-"), NS.FormatMoneyPlain(math.abs(pnl))
+    ))
+  end
+
+  return fs, frozen, dStop
 end
 
 function H.BuildItemAnalyzeConfig(item, baseCfg, forceNoAutoLimit)
@@ -1157,6 +1310,7 @@ function H.BuildItemAnalyzeConfig(item, baseCfg, forceNoAutoLimit)
     or nil
   return {
     minProfitCopper = base.minProfitCopper,
+    minProfitPct = forceNoAutoLimit and 0 or (base.minProfitPct ~= nil and base.minProfitPct or 10),
     maxBudgetCopper = base.maxBudgetCopper,
     maxBuyQty = base.maxBuyQty,
     autoLimit = (not forceNoAutoLimit) and base.autoLimit or false,
@@ -1165,10 +1319,52 @@ function H.BuildItemAnalyzeConfig(item, baseCfg, forceNoAutoLimit)
     refPrice = H.GetEffectiveRefPrice(item),
     spd = (item and item.spd) or 0,
     rate = (item and item.rate) or 0,
+    cat = (item and item.cat) or nil,
     inBag = inBag,
     ownSaleStats = ownStats,
+    ignoreEntryAnchor = true,
     calcDepositFn = function(q) return H.CalcDepositSafe(itemID, dur, q) end,
   }
+end
+
+-- Привязываем фолбэк активных лотов для Analyzer.BuildLevelsFromAH (2.1 REVISED)
+if NS.Analyzer then
+  NS.Analyzer.GetOwnedLotsFn = function()
+    return state.ownedLots
+  end
+end
+
+-- Итог круга «Скальпинга»: число сделок, число отказов и ТОП-2 причины отказов
+function H.FormatSniperLapSummary()
+  local dealCnt = 0
+  for _, v in pairs(state.sniperLapDeals or {}) do
+    if v then dealCnt = dealCnt + 1 end
+  end
+  local rejCnt = 0
+  local byReason = {}
+  for _, shortTxt in pairs(state.sniperLapRejects or {}) do
+    if shortTxt and shortTxt ~= "" then
+      rejCnt = rejCnt + 1
+      byReason[shortTxt] = (byReason[shortTxt] or 0) + 1
+    end
+  end
+  local sorted = {}
+  for k, cnt in pairs(byReason) do
+    table.insert(sorted, { k = k, c = cnt })
+  end
+  table.sort(sorted, function(a, b)
+    if a.c ~= b.c then return a.c > b.c end
+    return a.k < b.k
+  end)
+  local topStr = ""
+  if #sorted > 0 then
+    local parts = {}
+    for i = 1, math.min(2, #sorted) do
+      table.insert(parts, string.format("%s %d", sorted[i].k, sorted[i].c))
+    end
+    topStr = " (топ: " .. table.concat(parts, ", ") .. ")"
+  end
+  return dealCnt, rejCnt, topStr
 end
 
 function H.SetStatus(text, r, g, b)
@@ -1203,6 +1399,95 @@ function H.ResumeIfAutoPaused()
   end
 end
 
+-- ФИКС 1: Валидация ручного количества покупки по живым уровням стакана (защита от кейса Оленины!).
+-- Кнопку покупки НЕ блокирует: если realMarginPct < 0.12 ИЛИ realAvg > firstPrice * 1.25,
+-- показывает жёлтое предупреждение над полем «Кол-во» + кнопку «Вернуть безопасное кол-во».
+function H.UpdateManualBuyQtyWarning()
+  if not (refs.buyBox and refs.buyQtyInput and refs.buyWarnText and refs.buyRestoreSafeBtn and refs.buyQtyLbl) then
+    return nil
+  end
+  local function HideWarn()
+    refs.buyWarnText:Hide()
+    refs.buyRestoreSafeBtn:Hide()
+    refs.buyBox:SetHeight(60)
+    refs.buyBox:SetBackdropBorderColor(0.15, 0.45, 0.35, 0.9)
+    refs.buyQtyLbl:ClearAllPoints()
+    refs.buyQtyLbl:SetPoint("TOPLEFT", refs.buyBox, "TOPLEFT", 8, -32)
+  end
+
+  local itemID = state.selectedItemID
+  if (not itemID) or state.viewMode == "bag" or state.viewMode == "stats" or state.viewMode == "active" then
+    HideWarn()
+    return nil
+  end
+  local qty = math.floor(tonumber(refs.buyQtyInput:GetText()) or 0)
+  local sc = state.scannedData[itemID] or state.bagScannedData[itemID]
+  local lvls = sc and sc.levels
+  if qty <= 0 or (not lvls) or #lvls == 0 then
+    HideWarn()
+    return nil
+  end
+
+  local firstPrice = lvls[1].price or 0
+  if firstPrice <= 0 then
+    HideWarn()
+    return nil
+  end
+
+  local totalCost = 0
+  local remQ = qty
+  local levelsEaten = 0
+  for idx, lv in ipairs(lvls) do
+    if remQ <= 0 then break end
+    local tk = math.min(remQ, lv.qty or 0)
+    if tk > 0 then
+      totalCost = totalCost + tk * (lv.price or 0)
+      remQ = remQ - tk
+      levelsEaten = idx
+    end
+  end
+  if remQ > 0 and lvls[#lvls] then
+    totalCost = totalCost + remQ * (lvls[#lvls].price or 0)
+  end
+
+  local realAvg = totalCost / qty
+  local cfg = H.GetCurrentConfig()
+  local deal = (sc and sc.item) and NS.Analyzer.AnalyzeOrderBook(lvls, H.BuildItemAnalyzeConfig(sc.item, cfg, false)) or nil
+  local sellPrice = (deal and deal.sellPrice)
+    or (lvls[levelsEaten + 1] and lvls[levelsEaten + 1].price)
+    or (lvls[#lvls] and lvls[#lvls].price)
+    or firstPrice
+  local tailQty = (deal and deal.buyQty and deal.buyQty > 0) and deal.buyQty or math.max(1, lvls[1].qty or 1)
+
+  local netSell = sellPrice * 0.95
+  local realMarginPct = (netSell > 0) and ((netSell - realAvg) / netSell) or -1
+  local cfgPctRaw = (cfg and cfg.minProfitPct ~= nil) and cfg.minProfitPct or 10
+  local cfgPctFrac = (cfgPctRaw > 1) and (cfgPctRaw / 100.0) or cfgPctRaw
+  local minPct = math.max(0.10, cfgPctFrac)
+  local avgSpiked = (realAvg > firstPrice * 1.25)
+  local lowMargin = (realMarginPct < minPct)
+
+  if lowMargin or avgSpiked then
+    local marginDisplay = math.floor(realMarginPct * 100 + 0.5)
+    refs.buyWarnText:SetText(string.format(
+      "|cffffd100Внимание: %d шт съедает %d ур., ср. %s вместо %s, маржа %d%%. Реком: %d шт|r",
+      qty, levelsEaten, NS.FormatMoneyPlain(math.floor(realAvg + 0.5)), NS.FormatMoneyPlain(firstPrice), marginDisplay, tailQty
+    ))
+    refs.buyWarnText:Show()
+    refs.buyRestoreSafeBtn._safeQty = tailQty
+    refs.buyRestoreSafeBtn:SetText(string.format("Вернуть безопасное кол-во (%d)", tailQty))
+    refs.buyRestoreSafeBtn:Show()
+    refs.buyBox:SetHeight(104)
+    refs.buyBox:SetBackdropBorderColor(1.0, 0.78, 0.20, 1.0)
+    refs.buyQtyLbl:ClearAllPoints()
+    refs.buyQtyLbl:SetPoint("TOPLEFT", refs.buyBox, "TOPLEFT", 8, -76)
+    return { risky = true, levelsEaten = levelsEaten, realAvg = realAvg, realMarginPct = realMarginPct, tailQty = tailQty }
+  else
+    HideWarn()
+    return { risky = false, levelsEaten = levelsEaten, realAvg = realAvg, realMarginPct = realMarginPct, tailQty = tailQty }
+  end
+end
+
 function H.CancelPendingPurchase(silent)
   if state.pendingPurchase then
     state.pendingPurchase = nil
@@ -1215,6 +1500,12 @@ function H.CancelPendingPurchase(silent)
     H.SetActionMsg("Покупка отменена.", 0.8, 0.7, 0.4)
   end
   H.ResumeIfAutoPaused()
+  if state.scalpPausedForBuy then
+    state.scalpPausedForBuy = false
+    if refs.startSniperFn and state.isAHOpen then
+      refs.startSniperFn()
+    end
+  end
 end
 
 -- A9 (REVISED): Поиск первого НЕЗАЛОЧЕННОГО слота в сумках с нужным itemID (биржа Forever сама консолидирует все стеки в 1 PostCommodity!)
@@ -1283,9 +1574,43 @@ local ACTIVE_HEADER_TITLES = {
   from   = "Моя цена",
   wall   = "Мин. аук",
   cost   = "Хвост",
-  profit = "Сумма",
+  profit = "Возраст",
   total  = "Совет",
 }
+
+function H.GetLotAgeHours(lot)
+  if not lot or lot.status ~= 0 then return 0 end
+  if NS.RiskGuard and NS.RiskGuard.GetLotAgeHours then
+    return NS.RiskGuard.GetLotAgeHours(lot, state.db)
+  end
+  local rem = tonumber(lot.timeLeftSeconds)
+  if rem and rem > 0 then
+    if rem <= 7200 then return math.max(0, (7200 - rem) / 3600.0) end
+    if rem <= 28800 then return math.max(0, (28800 - rem) / 3600.0) end
+    return math.max(0, (86400 - rem) / 3600.0)
+  end
+  return 0
+end
+
+function H.FormatLotAge(lot)
+  if not lot or lot.status ~= 0 then return "|cff94a3b8—|r" end
+  local h = H.GetLotAgeHours(lot)
+  local txt
+  if h < 0.08 then
+    txt = "<5м"
+  elseif h < 10 then
+    txt = string.format("%.1fч", h)
+  else
+    txt = string.format("%dч", math.floor(h + 0.5))
+  end
+  if h >= 18 then
+    return "|cffff8a65" .. txt .. "|r"
+  elseif h >= 6 then
+    return "|cfffbbf24" .. txt .. "|r"
+  else
+    return "|cffcbd5e1" .. txt .. "|r"
+  end
+end
 
 function H.GetHeaderTitleForMode(key, baseTitle)
   if state.viewMode == "stats" and STATS_HEADER_TITLES[key] then
@@ -1350,8 +1675,8 @@ function H.SortActiveRows(rows)
       va = (a.lot.status == 1) and ((a.analysis and a.analysis.mailRemSec) or 0) or ((a.analysis and a.analysis.itemsAhead) or 0)
       vb = (b.lot.status == 1) and ((b.analysis and b.analysis.mailRemSec) or 0) or ((b.analysis and b.analysis.itemsAhead) or 0)
     elseif key == "profit" then
-      va = (a.lot.price or 0) * (a.lot.qty or 1)
-      vb = (b.lot.price or 0) * (b.lot.qty or 1)
+      va = (a.lot.status == 0) and H.GetLotAgeHours(a.lot) or -1
+      vb = (b.lot.status == 0) and H.GetLotAgeHours(b.lot) or -1
     else -- "total" (совет / приоритет действия)
       va = ACTIVE_CODE_RANK[a.analysis and a.analysis.code or "UNKNOWN"] or 0
       vb = ACTIVE_CODE_RANK[b.analysis and b.analysis.code or "UNKNOWN"] or 0
@@ -1437,6 +1762,9 @@ function H.SortDealsTable()
     elseif key == "cost" then
       va = a.totalCost or 0
       vb = b.totalCost or 0
+    elseif key == "age" then
+      va = a.stockAgeHours or 0
+      vb = b.stockAgeHours or 0
     elseif key == "total" then
       va = a.totalProfit or 0
       vb = b.totalProfit or 0
@@ -1453,6 +1781,64 @@ function H.SortDealsTable()
 end
 
 -- Пересчёт и пересортировка таблицы сделок из уже просканированных данных (МГНОВЕННО)
+-- Умный подбор цены продажи для [ФЛИП] в «Продаже»:
+-- 1) Перешагивает мелкий перебивший хвост (остаток 1-10 шт), если за ним в стакане есть реальная стена >= безубытка!
+-- 2) Если рынок чуть просел, пока забирал с почты (до -15%, или до -22% для 1c ящиков/заданий),
+--    держит цену минимум в БЕЗУБЫТОК (0% чистыми после 5% комиссии — тег [В 0]), а не сливает в минус!
+function H.PickSmartBagSellPrice(itemID, levels, buyUnit, deal)
+  local minP = (levels and levels[1] and levels[1].price) or 0
+  local baseP = (deal and deal.sellPrice) or minP
+  if not buyUnit or buyUnit <= 0 then
+    return baseP, nil
+  end
+  local breakEven = math.ceil(buyUnit / 0.95)
+  -- Если уже в плюсе или в 0 по базовой стене — отлично!
+  if baseP >= breakEven then
+    return baseP, nil
+  end
+  -- Ищем в первых 10 уровнях живого стакана реальную стену (>= breakEven и не космос <= breakEven * 1.25)
+  local maxReasonable = math.floor(breakEven * 1.25 + 0.5)
+  local minWall = (state.db and tonumber(state.db.minWallQty)) or 5
+  local wallCandidate = nil
+  local firstAboveBE = nil
+  local qtyBelow = 0
+  for i = 1, math.min(#(levels or {}), 10) do
+    local lv = levels[i]
+    if lv and (lv.price or 0) > 0 then
+      if lv.price < breakEven then
+        if not lv.isOwner then
+          qtyBelow = qtyBelow + (lv.qty or 0)
+        end
+      else
+        if lv.price <= maxReasonable then
+          if not firstAboveBE then firstAboveBE = lv.price end
+          local reqW = (lv.price >= 10000) and 3 or minWall
+          if (lv.qty or 0) >= reqW and not wallCandidate then
+            wallCandidate = lv.price
+            break
+          end
+        else
+          break
+        end
+      end
+    end
+  end
+  -- Если перед стеной лежит небольшой хвост (<= 15 шт) и в стакане есть стена >= безубытка — встаём по стене в плюс!
+  if wallCandidate and qtyBelow <= 15 then
+    return wallCandidate, "wall"
+  end
+  if firstAboveBE and qtyBelow <= 8 then
+    return firstAboveBE, "wall"
+  end
+  -- Иначе проверяем, насколько рынок просел от безубытка: если просадка умеренная — держим ровно [В 0]!
+  local isFlat = H.IsFlatOneCopperItem(itemID)
+  local maxDipPct = isFlat and 0.22 or 0.15
+  if minP > 0 and minP >= math.floor(breakEven * (1.0 - maxDipPct)) then
+    return breakEven, "breakeven"
+  end
+  return baseP, nil
+end
+
 function H.RebuildDealsAndRefresh()
   local cfg = H.GetCurrentConfig()
   local onlyHot = state.db.onlyHot and true or false
@@ -1460,8 +1846,14 @@ function H.RebuildDealsAndRefresh()
 
   if state.viewMode == "stats" then
     H.EnsureDB()
-    local d = (state.statsDays and state.statsDays > 0) and state.statsDays or nil
-    local model = NS.Stats.Compute(state.db.ledger, d, H.GetKnownBuyPrice)
+    local d = state.statsDays
+    local customCut = nil
+    if d == "today" then
+      customCut = (NS.RiskGuard and NS.RiskGuard.GetTradingDayStart) and NS.RiskGuard.GetTradingDayStart() or nil
+    elseif type(d) ~= "number" or d <= 0 then
+      d = nil
+    end
+    local model = NS.Stats.Compute(state.db.ledger, d, H.GetKnownBuyPrice, customCut)
     H.SortStatRows(model.flips)
     H.SortStatRows(model.farmed)
     state.statsData = model
@@ -1532,6 +1924,7 @@ function H.RebuildDealsAndRefresh()
     end
 
     H.UpdateHeaderSortVisuals()
+    if H.UpdateActiveBatchCancelButtons then H.UpdateActiveBatchCancelButtons() end
     UI.RefreshDealList()
     UI.RefreshRightPanel()
     return
@@ -1720,16 +2113,20 @@ function H.RebuildDealsAndRefresh()
     end
 
     H.UpdateHeaderSortVisuals()
+    if H.UpdateActiveBatchCancelButtons then H.UpdateActiveBatchCancelButtons() end
     UI.RefreshDealList()
     UI.RefreshRightPanel()
     return
   end
 
   if state.viewMode == "sniper" then
-    -- Вкладка «Снайпер»: накопительный список купленных и избранных товаров с быстрым поиском дырок!
+    H.RefreshDisciplineState()
+    -- Вкладка «Скальпинг»: узкий список «Проверенные» с быстрым поиском дырок!
     H.EnsureCatalogMaps()
     local ids = (NS.Sniper and NS.Sniper.GetOrderedIds) and NS.Sniper.GetOrderedIds(state.db) or {}
     local hitsCount = 0
+    local isUnload = state.lastFrozenInfo and state.lastFrozenInfo.isUnloadMode
+    state.rejectedGaps = state.rejectedGaps or {}
     for _, iid in ipairs(ids) do
       local rec = state.db.watchlist and state.db.watchlist[iid]
       local savedName = (type(rec) == "table" and rec.name and rec.name ~= "") and rec.name or nil
@@ -1741,20 +2138,41 @@ function H.RebuildDealsAndRefresh()
       local scanned = state.scannedData[iid] or state.bagScannedData[iid]
       local lvls = scanned and scanned.levels
       local minP = (lvls and lvls[1] and lvls[1].price) or H.GetEffectiveRefPrice(it) or 0
-      local liveDeal = (lvls and #lvls >= 2)
-        and NS.Analyzer.AnalyzeOrderBook(lvls, H.BuildItemAnalyzeConfig(it, cfg, false))
-        or nil
+      local liveDeal, rej = nil, nil
+      if lvls and #lvls >= 1 then
+        liveDeal, rej = NS.Analyzer.AnalyzeOrderBook(lvls, H.BuildItemAnalyzeConfig(it, cfg, false))
+      end
+      if rej then
+        state.rejectedGaps[iid] = rej
+      else
+        state.rejectedGaps[iid] = nil
+      end
       if liveDeal then hitsCount = hitsCount + 1 end
+      local sAvgBuy = (liveDeal and liveDeal.avgBuy) or (lvls and lvls[1] and lvls[1].price) or 0
+      local sFair, sFairSrc, sOverPct, sIsHigh, sIsLow, sIsWarm = nil, nil, 0, false, false, false
+      if sAvgBuy > 0 then
+        sFair, sFairSrc, sOverPct, sIsHigh, sIsLow, sIsWarm = H.EvalHighsRisk(iid, it, sAvgBuy)
+      end
       local buysCnt = (type(rec) == "table" and rec.buys) or 0
       table.insert(state.deals, {
         item = it,
         buyQty = (liveDeal and liveDeal.buyQty) or 0,
         firstPrice = (liveDeal and liveDeal.firstPrice) or minP,
+        avgBuy = (liveDeal and liveDeal.avgBuy) or nil,
         sellPrice = (liveDeal and liveDeal.sellPrice) or 0,
         totalCost = (liveDeal and liveDeal.profitPerUnit) or 0, -- колонка «+Проф/шт»
         profitPerUnit = (liveDeal and liveDeal.totalProfit) or 0, -- колонка «+Итого»
         totalProfit = (liveDeal and liveDeal.totalProfit) or 0,
         liveDeal = liveDeal,
+        fairPrice = sFair,
+        fairSrc = sFairSrc,
+        overPct = sOverPct,
+        isHigh = sIsHigh,
+        isLow = sIsLow,
+        isWarm = sIsWarm,
+        rejectReason = rej and rej.reason or nil,
+        rejectShort = rej and rej.short or nil,
+        rejectCode = rej and rej.code or nil,
         steps = liveDeal and liveDeal.steps or nil,
         hasLiveLevels = (lvls and #lvls > 0) and true or false,
         isSniperRow = true,
@@ -1772,11 +2190,12 @@ function H.RebuildDealsAndRefresh()
     end)
     if refs.sniperHdrText then
       refs.sniperHdrText:SetText(string.format(
-        "|cffffd100Снайпер (%d)|r  |cff94a3b8— накопительный список (дырок сейчас: |cff34d399%d|r • ПКМ по строке = убрать)|r",
+        "|cffffd100Скальпинг (%d)|r  |cff94a3b8— дырок сейчас: |cff34d399%d|r • ПКМ = убрать|r",
         #ids, hitsCount
       ))
     end
     H.UpdateHeaderSortVisuals()
+    if H.UpdateActiveBatchCancelButtons then H.UpdateActiveBatchCancelButtons() end
     UI.RefreshDealList()
     UI.RefreshRightPanel()
     return
@@ -1829,8 +2248,8 @@ function H.RebuildDealsAndRefresh()
         local lv1 = entry.levels and entry.levels[1]
         local minP = lv1 and lv1.price or 0
         local deal = NS.Analyzer.AnalyzeOrderBook(entry.levels, H.BuildItemAnalyzeConfig(entry.item, cfg, true))
-        local sellP = (deal and deal.sellPrice) or minP
         local buyUnit = H.GetKnownBuyPrice(itemID)
+        local sellP, bagPriceMode = H.PickSmartBagSellPrice(itemID, entry.levels, buyUnit, deal)
         if (not onlyFlips) or (buyUnit ~= nil) then
           local estProfitUnit = 0
           local estTotalProfit = 0
@@ -1846,16 +2265,19 @@ function H.RebuildDealsAndRefresh()
             estProfitUnit = math.floor(estTotalProfit / inBag)
           end
           local _, bestTail = H.BuildBagTailOptions(entry.levels, inBag, buyUnit, deal)
+          local fIt = state.lastFrozenInfo and state.lastFrozenInfo.items and state.lastFrozenInfo.items[itemID]
           table.insert(state.deals, {
             item = entry.item,
             buyQty = inBag,
             firstPrice = buyUnit or 0,
             sellPrice = sellP,
+            bagPriceMode = bagPriceMode,
             totalCost = (buyUnit or sellP) * inBag,
             profitPerUnit = estProfitUnit,
             totalProfit = estTotalProfit,
             isBagRow = true,
             hasBuyPrice = (buyUnit ~= nil),
+            stockAgeHours = fIt and fIt.ageHours or 0,
             bagTailVerdict = bestTail and bestTail.verdict or nil,
             bagTailQty = bestTail and bestTail.qty or 0,
             bagTailCombined = bestTail and bestTail.combined or 0,
@@ -1867,10 +2289,19 @@ function H.RebuildDealsAndRefresh()
   else
     local noHighs = (state.db.noHighs ~= false)
     local skippedHighs = 0
+    state.rejectedGaps = state.rejectedGaps or {}
+    wipe(state.rejectedGaps)
+    local verifiedOnly = (state.gapsChipMode == "verified")
     for itemID, entry in pairs(state.scannedData) do
-      -- Фильтруем также по активным галочкам категорий, ходовости и защите «Без хаёв»
-      if state.db.categories[entry.item.cat] and ((not onlyHot) or H.IsHotItem(entry.item)) then
-        local deal = NS.Analyzer.AnalyzeOrderBook(entry.levels, H.BuildItemAnalyzeConfig(entry.item, cfg, false))
+      local passCat = verifiedOnly
+        and (state.db.watchlist and state.db.watchlist[itemID] and true or false)
+        or (state.db.categories[entry.item.cat] and true or false)
+      local stopped = (NS.RiskGuard and NS.RiskGuard.IsStopped) and NS.RiskGuard.IsStopped(state.db, itemID) or false
+      if passCat and (not stopped) and ((not onlyHot) or H.IsHotItem(entry.item)) then
+        local deal, rej = NS.Analyzer.AnalyzeOrderBook(entry.levels, H.BuildItemAnalyzeConfig(entry.item, cfg, false))
+        if rej then
+          state.rejectedGaps[itemID] = rej
+        end
         if deal then
           local avgBuy = (deal.buyQty and deal.buyQty > 0) and math.floor((deal.totalCost or 0) / deal.buyQty + 0.5) or (deal.firstPrice or 0)
           local fair, fSrc, overPct, isHigh, isLow, isWarm, isRel = H.EvalHighsRisk(itemID, entry.item, avgBuy)
@@ -1902,6 +2333,8 @@ function H.RebuildDealsAndRefresh()
     end
   end
 
+  H.RefreshDisciplineState()
+  if H.UpdateCalmCaption then H.UpdateCalmCaption() end
   H.SortDealsTable()
   H.UpdateHeaderSortVisuals()
   UI.RefreshDealList()
@@ -1909,12 +2342,119 @@ function H.RebuildDealsAndRefresh()
   if refs.updatePostAllBtnFn then refs.updatePostAllBtnFn() end
 end
 
--- Умный автопилот срока выставления строго 2ч / 8ч (24ч оставлено ТОЛЬКО для ручного клика!):
--- Возвращает dur (1=2ч | 2=8ч | nil если даже на 2ч залог слишком велик), dep, reason
+-- Форматирование запаса по марже: >= 10% зелёным («запас 12%»), < 10% жёлтым («запас 6%»)
+function H.FormatMarginText(marginPct)
+  local pct = math.floor((tonumber(marginPct) or 0) * 100 + 0.5)
+  local clr = (pct >= 10) and "|cff34d399" or "|cfffbbf24"
+  return string.format("%sзапас %d%%|r", clr, pct), pct
+end
+
+function H.FormatMarginCompact(marginPct)
+  local pct = math.floor((tonumber(marginPct) or 0) * 100 + 0.5)
+  local clr = (pct >= 10) and "|cff34d399" or "|cfffbbf24"
+  return string.format("%s(%d%%)|r", clr, pct), pct
+end
+
+-- Живая строка текущих настроек скана (справа под «Сканировать»)
+function H.UpdateCalmCaption()
+  if not (refs.calmCaption and state.db) then return end
+  local db = state.db
+  local pct = (db.minProfitPct ~= nil) and tonumber(db.minProfitPct) or 10
+  local bud = tonumber(db.maxBudgetGold) or 5
+  local qty = tonumber(db.maxBuyQty) or 25
+  local isCalmCats = db.categories
+    and db.categories.crates and db.categories.ore and db.categories.consumables
+    and db.categories.herbs and db.categories.food_buffs
+    and (not db.categories.enchant) and (not db.categories.cloth_leather) and (not db.categories.parts_other)
+  local isCalmPreset = (tonumber(db.minProfitSilver) == 2) and (pct == 10) and (bud == 5) and (qty == 25)
+    and (db.autoLimit ~= false) and (db.onlyHot and true or false) and (db.skipCheap and true or false)
+    and (db.noHighs ~= false) and isCalmCats and (state.gapsChipMode ~= "verified")
+  if isCalmPreset then
+    refs.calmCaption:SetText("|cff34d399Широкий скан • запас 10% • бюджет 5g • до 25 шт|r")
+  else
+    local tag = (state.gapsChipMode == "verified") and "Проверенные" or "Текущий скан"
+    local limNote = (db.autoLimit ~= false) and string.format("до %d шт (авто)", qty) or string.format("до %d шт", qty)
+    local highNote = (db.noHighs ~= false) and "" or " • |cffff8a65Без хаёв ВЫКЛ|r"
+    refs.calmCaption:SetText(string.format(
+      "|cff38bdf8%s|r • запас %d%% • бюджет %sg • %s%s",
+      tag, math.floor(pct + 0.5), tostring(bud), limNote, highNote
+    ))
+  end
+end
+
+-- Кнопка «Спокойный режим» (возврат к лучшему рабочему режиму 29.11 в один клик, без блокировок!)
+function H.ApplyCalmMode()
+  H.EnsureDB()
+  local db = state.db
+  db.minProfitSilver = 2
+  db.minProfitPct = 10
+  db.maxBudgetGold = 5
+  db.maxBuyQty = 25
+  db.autoLimit = true
+  db.onlyHot = true
+  db.skipCheap = true
+  db.noHighs = true
+  db.sellDurationAuto = true
+  db.sellDuration = 2
+  db.categories = db.categories or {}
+  local calmCats = {
+    crates = true,
+    ore = true,
+    consumables = true,
+    herbs = true,
+    food_buffs = true,
+    enchant = false,
+    cloth_leather = false,
+    parts_other = false,
+  }
+  for k, v in pairs(calmCats) do
+    db.categories[k] = v
+    if catCheckboxes[k] then
+      catCheckboxes[k]:SetChecked(v)
+    end
+  end
+  state.gapsChipMode = "custom"
+  state.userTouchedDuration = false
+
+  if refs.minProfitInput then refs.minProfitInput:SetText("2") end
+  if refs.minMarginPctInput then refs.minMarginPctInput:SetText("10") end
+  if refs.maxBudgetInput then refs.maxBudgetInput:SetText("5") end
+  if refs.maxQtyInput then refs.maxQtyInput:SetText("25") end
+  if refs.autoLimitCb then refs.autoLimitCb:SetChecked(true) end
+  if refs.hotCb then refs.hotCb:SetChecked(true) end
+  if refs.skipCb then refs.skipCb:SetChecked(true) end
+  if refs.noHighsCb then refs.noHighsCb:SetChecked(true) end
+  if refs.noHighsLbl then refs.noHighsLbl:SetText("|cff34d399Без хаёв|r") end
+  if refs.updateAllCatsBtnFn then refs.updateAllCatsBtnFn() end
+  H.UpdatePresetButtonsVisual()
+  H.UpdateDurationButtonsVisual()
+
+  if state.viewMode ~= "gaps" and SwitchPage then
+    SwitchPage("gaps")
+  else
+    H.RebuildDealsAndRefresh()
+  end
+  if H.UpdateCalmCaption then H.UpdateCalmCaption() end
+  local qList = H.BuildSelectedItemList()
+  H.SetStatus(string.format(
+    "Спокойный режим: Широкий скан (%d товаров) • запас 10%% • бюджет 5g • до 25 шт — жми «Сканировать»!",
+    #(qList or {})
+  ), 0.25, 0.95, 0.55)
+end
+
+-- Авто-срок выставления (подсказка, НЕ запрет: 2ч/8ч/24ч всегда можно переключить вручную!)
+-- vendor=0 (30 ящиков + запечатанные задания, депозит 1c) -> 24ч (dur=3); остальные -> 8ч (dur=2)
 function H.RecommendDuration2or8(itemID, qty, expectedProfit, itemMeta)
   local q = (qty and qty > 0) and qty or 1
   if H.IsFlatOneCopperItem(itemID) then
-    return 2, 1, "ящик/задание (1c)" -- 8ч: не залипает на сутки, а стоит 1 медь!
+    if state.db and state.db.sellDurationAuto ~= false then
+      return 3, 1, "ящик/задание (1c -> 24ч)"
+    end
+    return 2, 1, "ящик/задание (1c)"
+  end
+  if state.db and state.db.sellDurationAuto ~= false then
+    local dep8 = H.CalcDepositSafe(itemID, 2, q)
+    return 2, dep8, "8ч (авто)"
   end
 
   local dep8 = H.CalcDepositSafe(itemID, 2, q)
@@ -1957,6 +2497,158 @@ function H.RecommendDuration2or8(itemID, qty, expectedProfit, itemMeta)
   return 2, dep8, "спокойный"
 end
 
+-- Пакетная отмена лотов в «Моих лотах» (1 клик = 1 реально подтверждённая отмена, с уважением к троттлингу WoW!)
+-- 4 раздельных очереди (зелёные «Жди продажу» FIRST НЕ трогает ни одна кнопка!):
+--   "repost" -> ТОЛЬКО жёлтые «ПЕРЕСТАВИТЬ» (REPOST)
+--   "tail"   -> ТОЛЬКО голубые «КУПИ ХВОСТ» (BUY_TAIL)
+--   "hold"   -> ТОЛЬКО красные «ЖДИ (в минус)» (HOLD)
+--   "all"    -> ВСЕ перебитые вместе (REPOST + BUY_TAIL + HOLD)
+function H.BuildActiveCancelQueues()
+  local queues = { repost = {}, tail = {}, hold = {}, all = {} }
+  local nowT = time()
+  state.confirmedCanceledIds = state.confirmedCanceledIds or {}
+  for aid, ts in pairs(state.confirmedCanceledIds) do
+    if (nowT - (ts or 0)) > 4 then
+      state.confirmedCanceledIds[aid] = nil
+    end
+  end
+  if state.viewMode ~= "active" then
+    return queues
+  end
+  for _, row in ipairs(state.deals or {}) do
+    if row and row.isOwnedRow and row.lot and row.lot.status == 0 and row.analysis then
+      local an = row.analysis
+      local bucket = nil
+      if an.code == "REPOST" then
+        bucket = "repost"
+      elseif an.code == "BUY_TAIL" then
+        bucket = "tail"
+      elseif an.code == "HOLD" then
+        bucket = "hold"
+      end
+      if bucket then
+        local ids = row.lot.auctionIDs
+        local listIds = (ids and #ids > 0) and ids or (row.lot.auctionID and { row.lot.auctionID } or {})
+        for _, aid in ipairs(listIds) do
+          if aid and not state.confirmedCanceledIds[aid] then
+            local rec = { auctionID = aid, name = row.lot.name or "?", price = row.lot.price or 0, qty = row.lot.qty or 1 }
+            table.insert(queues[bucket], rec)
+            table.insert(queues.all, rec)
+          end
+        end
+      end
+    end
+  end
+  return queues
+end
+
+function H.UpdateActiveBatchCancelButtons()
+  local queues = H.BuildActiveCancelQueues()
+  local canAct = state.isAHOpen and true or false
+  local busy = (state.pendingCancelAid ~= nil)
+
+  local cfgBtns = {
+    { btn = refs.cancelRepostBtn,   kind = "repost", lbl = "Переставить выгодные", r = 0.08, g = 0.46, b = 0.34 },
+    { btn = refs.cancelTailBtn,     kind = "tail",   lbl = "Купи хвост",           r = 0.08, g = 0.34, b = 0.48 },
+    { btn = refs.cancelHoldBtn,     kind = "hold",   lbl = "ЖДИ в минус",          r = 0.54, g = 0.14, b = 0.14 },
+    { btn = refs.cancelUndercutBtn, kind = "all",    lbl = "Снять «Перебили»",     r = 0.44, g = 0.14, b = 0.30 },
+  }
+  for _, cb in ipairs(cfgBtns) do
+    if cb.btn then
+      local cnt = #(queues[cb.kind] or {})
+      if busy and state.pendingCancelKind == cb.kind then
+        cb.btn:SetText(string.format("Снимаю... (%d)", cnt))
+        cb.btn:SetBackdropColor(0.50, 0.34, 0.08, 1.0)
+        cb.btn:SetEnabled(false)
+      else
+        cb.btn:SetText(string.format("%s (%d)", cb.lbl, cnt))
+        cb.btn:SetEnabled(canAct and (not busy) and cnt > 0)
+        cb.btn:SetBackdropColor((cnt > 0) and cb.r or 0.16, (cnt > 0) and cb.g or 0.18, (cnt > 0) and cb.b or 0.22, 1.0)
+      end
+    end
+  end
+end
+
+function H.CancelNextInActiveQueue(kind)
+  if not state.isAHOpen then
+    H.SetStatus("Открой аукцион у аукциониста!", 1.0, 0.45, 0.45)
+    return
+  end
+  if state.pendingCancelAid then
+    H.SetStatus("Жду подтверждения снятия от сервера (доля секунды)...", 1.0, 0.80, 0.30)
+    return
+  end
+  if C_AuctionHouse and C_AuctionHouse.IsThrottledMessageSystemReady then
+    local okR, ready = pcall(C_AuctionHouse.IsThrottledMessageSystemReady)
+    if okR and ready == false then
+      H.SetStatus("Аукцион переваривает прошлый запрос — нажми ещё раз через полсекунды!", 1.0, 0.80, 0.30)
+      return
+    end
+  end
+  local queues = H.BuildActiveCancelQueues()
+  local q = queues[kind] or {}
+  local tagMap = {
+    repost = "«Переставить»",
+    tail   = "«Купи хвост»",
+    hold   = "«ЖДИ в минус»",
+    all    = "«Перебили»",
+  }
+  local tag = tagMap[kind] or "«Перебили»"
+  if #q == 0 then
+    H.SetStatus("В группе " .. tag .. " лотов нет (сначала нажми «Проверить перебития»).", 0.9, 0.78, 0.35)
+    H.UpdateActiveBatchCancelButtons()
+    return
+  end
+
+  -- Ищем первый реально отменяемый auctionID
+  local chosen = nil
+  for _, cand in ipairs(q) do
+    local canC = true
+    if C_AuctionHouse and C_AuctionHouse.CanCancelAuction then
+      local okC, resC = pcall(C_AuctionHouse.CanCancelAuction, cand.auctionID)
+      if okC and resC == false then canC = false end
+    end
+    if canC then
+      chosen = cand
+      break
+    end
+  end
+  if not chosen then
+    H.SetStatus("Сервер пока не разрешает отмену этих лотов — нажми «Обновить список»!", 1.0, 0.65, 0.30)
+    H.SafeQueryOwnedAuctions(0)
+    return
+  end
+
+  state.pendingCancelAid = chosen.auctionID
+  state.pendingCancelName = chosen.name
+  state.pendingCancelKind = kind
+  state.repostFlowActive = (kind == "repost")
+  state.pendingCancelSeq = (state.pendingCancelSeq or 0) + 1
+  local mySeq = state.pendingCancelSeq
+  H.UpdateActiveBatchCancelButtons()
+
+  local ok, err = pcall(C_AuctionHouse.CancelAuction, chosen.auctionID)
+  if ok then
+    H.SetStatus(string.format("Снимаю (%s): %s...", tag, chosen.name), 1.0, 0.80, 0.30)
+    -- Страховочный таймер на случай, если событие AUCTION_CANCELED не пришло
+    if C_Timer and C_Timer.After then
+      C_Timer.After(2.0, function()
+        if state.pendingCancelSeq == mySeq and state.pendingCancelAid == chosen.auctionID then
+          state.pendingCancelAid = nil
+          state.pendingCancelKind = nil
+          H.SafeQueryOwnedAuctions(0)
+          H.UpdateActiveBatchCancelButtons()
+        end
+      end)
+    end
+  else
+    state.pendingCancelAid = nil
+    state.pendingCancelKind = nil
+    H.SetStatus("Не удалось снять лот: " .. tostring(err), 1.0, 0.4, 0.4)
+    H.UpdateActiveBatchCancelButtons()
+  end
+end
+
 -- Умный подбор лучшего срока выставления (строго 2ч / 8ч) под условия прибыльности и риска депозита.
 -- Красные (убыточные) строки и лоты, где даже на 2ч депозит съедает >= 30% прибыли, НЕ допускаются!
 function H.ChooseBestSellPlanForRow(deal)
@@ -1981,7 +2673,7 @@ function H.ChooseBestSellPlanForRow(deal)
   local expectedProfit = buyUnit and (netTotal - buyUnit * qty) or netTotal
   local allowNearZero = state.db and state.db.bagAllowNearZero and true or false
   local isNearZeroUnfreeze = false
-  if expectedProfit <= 0 then
+  if expectedProfit < 0 then
     if allowNearZero and buyUnit and buyUnit > 0 then
       local invested = buyUnit * qty
       local lossPct = (invested > 0) and ((-expectedProfit) / invested) or 1.0
@@ -1997,11 +2689,17 @@ function H.ChooseBestSellPlanForRow(deal)
 
   local chosenDur, chosenDep, durReason
   if isNearZeroUnfreeze then
-    chosenDur = 1 -- 2ч для разморозки: минимальный депозит!
-    chosenDep = H.CalcDepositSafe(itemID, 1, qty)
-    durReason = "разморозка до -10%"
-    if chosenDep > math.floor(netTotal * 0.15) then
-      return nil, "dep_too_high"
+    if H.IsFlatOneCopperItem(itemID) then
+      chosenDur = 3 -- ящик/задание (деп 1c): 24ч!
+      chosenDep = 1
+      durReason = "ящик 1c -> 24ч"
+    else
+      chosenDur = 1 -- 2ч для разморозки: минимальный депозит!
+      chosenDep = H.CalcDepositSafe(itemID, 1, qty)
+      durReason = "разморозка до -10%"
+      if chosenDep > math.floor(netTotal * 0.15) then
+        return nil, "dep_too_high"
+      end
     end
   else
     chosenDur, chosenDep, durReason = H.RecommendDuration2or8(itemID, qty, expectedProfit, deal.item)
@@ -2491,8 +3189,8 @@ function UI.RefreshDealList()
                   or (NS.ActiveDeals and NS.ActiveDeals.FormatTimeLeft(lot.timeLeftSeconds, lot.timeLeft))
                   or "—"
                 GameTooltip:AddDoubleLine(
-                  string.format("Твой лот: %d шт x %s", lot.qty or 1, NS.FormatMoneyPlain(lot.price or 0)),
-                  lot.status == 1 and "КУПЛЕНО" or ("осталось: " .. timeStr),
+                  string.format("Твой лот: %d шт x %s (сумма %s)", lot.qty or 1, NS.FormatMoneyPlain(lot.price or 0), NS.FormatMoneyPlain((lot.price or 0) * (lot.qty or 1))),
+                  lot.status == 1 and "КУПЛЕНО" or string.format("возраст: %s • ост: %s", H.FormatLotAge(lot), timeStr),
                   0.0, 0.9, 1.0,
                   lot.status == 1 and 0.2 or 0.85, lot.status == 1 and 0.95 or 0.85, lot.status == 1 and 0.55 or 0.85
                 )
@@ -2543,6 +3241,79 @@ function UI.RefreshDealList()
                   0.75, 0.85, 0.95,
                   depRisk <= 10 and 0.2 or 1.0, depRisk <= 10 and 0.95 or 0.72, depRisk <= 10 and 0.55 or 0.28
                 )
+                local mVal = self.deal.marginPct
+                if mVal == nil and self.deal.sellPrice and self.deal.sellPrice > 0 and self.deal.profitPerUnit then
+                  mVal = self.deal.profitPerUnit / (self.deal.sellPrice * 0.95)
+                end
+                if mVal ~= nil then
+                  local mTxt, mPctInt = H.FormatMarginText(mVal)
+                  GameTooltip:AddDoubleLine(
+                    "  Запас по марже:",
+                    mTxt,
+                    0.75, 0.85, 0.95,
+                    mPctInt >= 10 and 0.2 or 1.0, mPctInt >= 10 and 0.95 or 0.82, mPctInt >= 10 and 0.55 or 0.25
+                  )
+                end
+              end
+              -- Предупреждение прямо при наведении: не задрана ли цена выше обычной рыночной!
+              if (not self.deal.isOwnedRow) and (not self.deal.isStatRow) and (not self.deal.isBagRow) then
+                local curBuyU = self.deal.avgBuy
+                  or (self.deal.liveDeal and self.deal.liveDeal.avgBuy)
+                  or ((not self.deal.isSniperRow and self.deal.buyQty and self.deal.buyQty > 0 and (self.deal.totalCost or 0) > 0) and math.floor(self.deal.totalCost / self.deal.buyQty + 0.5))
+                  or self.deal.firstPrice
+                  or 0
+                if curBuyU > 0 then
+                  local fairP, fairSrc, overPct, isHigh, isLow, isWarm = H.EvalHighsRisk(self.deal.item.id, self.deal.item, curBuyU)
+                  if fairP and fairP > 0 then
+                    local srcTag = fairSrc and (" • " .. fairSrc) or ""
+                    GameTooltip:AddLine(" ")
+                    if isHigh then
+                      GameTooltip:AddLine(string.format(
+                        "СОМНИТЕЛЬНО! Обычно стоит дешевле: ~%s (+%.0f%%%s)",
+                        NS.FormatMoneyPlain(fairP), overPct, srcTag
+                      ), 1.0, 0.35, 0.30, true)
+                      GameTooltip:AddLine(string.format(
+                        "  Сейчас %s — это пик, цену могут быстро уронить обратно!",
+                        NS.FormatMoneyPlain(curBuyU)
+                      ), 1.0, 0.72, 0.30, true)
+                    elseif isWarm then
+                      GameTooltip:AddLine(string.format(
+                        "Осторожно: дороже обычного (+%.0f%% к ср. %s%s)",
+                        overPct, NS.FormatMoneyPlain(fairP), srcTag
+                      ), 1.0, 0.82, 0.25, true)
+                    elseif isLow then
+                      GameTooltip:AddLine(string.format(
+                        "Выгодная цена: ниже обычной (%.0f%% к ср. %s%s)",
+                        overPct, NS.FormatMoneyPlain(fairP), srcTag
+                      ), 0.25, 0.95, 0.55, true)
+                    else
+                      GameTooltip:AddLine(string.format(
+                        "Обычная цена рынка: ~%s (%s%.0f%%%s — норма)",
+                        NS.FormatMoneyPlain(fairP), (overPct >= 0 and "+" or ""), overPct, srcTag
+                      ), 0.70, 0.82, 0.92, true)
+                    end
+                  end
+                end
+              end
+              -- Показываем причину отклонения дырки прямо в тултипе строки (и пометку медленного rate < 60 в «Скальпинге»)
+              local rejReason = self.deal.rejectReason
+              if not rejReason and state.rejectedGaps and self.deal.item and self.deal.item.id then
+                local rg = state.rejectedGaps[self.deal.item.id]
+                if rg and rg.reason then rejReason = rg.reason end
+              end
+              if rejReason and rejReason ~= "" then
+                GameTooltip:AddLine(" ")
+                if self.deal.isSniperRow then
+                  GameTooltip:AddLine("Причина отказа: " .. tostring(rejReason), 1.0, 0.72, 0.25, true)
+                else
+                  GameTooltip:AddLine("Отклонено фильтром: " .. tostring(rejReason), 1.0, 0.72, 0.25, true)
+                end
+              end
+              if self.deal.isSniperRow and self.deal.item then
+                local rVal = tonumber(self.deal.item.rate) or 0
+                if rVal > 0 and rVal < 60 then
+                  GameTooltip:AddLine(string.format("rate %d%% — медленный (в очереди ниже быстрых)", rVal), 1.0, 0.82, 0.30)
+                end
               end
               GameTooltip:Show()
             end
@@ -2640,12 +3411,18 @@ function UI.RefreshDealList()
         elseif deal.isBagRow then
           local tag
           if deal.hasBuyPrice then
-            tag = ((deal.profitPerUnit or 0) >= 0) and "|cff34d399[ФЛИП]|r " or "|cffff6b6b[ФЛИП]|r "
+            if deal.bagPriceMode == "breakeven" then
+              tag = "|cfffbbf24[В 0]|r "
+            else
+              tag = ((deal.profitPerUnit or 0) >= 0) and "|cff34d399[ФЛИП]|r " or "|cffff6b6b[ФЛИП]|r "
+            end
           else
             tag = "|cff38bdf8[ФАРМ]|r "
           end
           local tailTag = ""
-          if deal.bagTailVerdict == "good" then
+          if deal.bagPriceMode == "wall" then
+            tailTag = "|cff34d399[СТЕНА]|r "
+          elseif deal.bagTailVerdict == "good" then
             tailTag = "|cff34d399[ХВОСТ+]|r "
           elseif deal.bagTailVerdict == "rescue" then
             tailTag = "|cffffd100[ХВОСТ~]|r "
@@ -2684,7 +3461,7 @@ function UI.RefreshDealList()
             else
               row.costText:SetText("|cff34d3990|r")
             end
-            row.profText:SetText(NS.FormatMoney((lot.price or 0) * (lot.qty or 1)))
+            row.profText:SetText(H.FormatLotAge(lot))
           end
           row.totalText:SetText((an and an.adviceShort) or "—")
         elseif deal.isStatRow then
@@ -2717,7 +3494,8 @@ function UI.RefreshDealList()
             if deal.liveDeal then
               row.qtyText:SetText(string.format("|cff34d399%d|r", deal.liveDeal.buyQty or 1))
               row.wallText:SetText(NS.FormatMoney(deal.liveDeal.sellPrice))
-              row.costText:SetText("|cff34d399+" .. NS.FormatMoneyPlain(deal.liveDeal.profitPerUnit) .. "|r")
+              local smTxt = H.FormatMarginCompact(deal.liveDeal.marginPct)
+              row.costText:SetText(string.format("|cff34d399+%s|r %s", NS.FormatMoneyPlain(deal.liveDeal.profitPerUnit), smTxt))
               row.profText:SetText("|cff4ade80+" .. NS.FormatMoneyPlain(deal.liveDeal.totalProfit) .. "|r")
               row.totalText:SetText("|cff34d399ДЫРКА!|r")
             elseif deal.hasLiveLevels then
@@ -2725,8 +3503,22 @@ function UI.RefreshDealList()
               row.wallText:SetText("|cff94a3b8нет|r")
               row.costText:SetText("|cff94a3b8—|r")
               row.profText:SetText("|cff94a3b8—|r")
-              local bTag = (deal.buysCount and deal.buysCount > 0) and string.format("|cff94a3b8купл:%d|r", deal.buysCount) or "|cff94a3b8тихо|r"
-              row.totalText:SetText(bTag)
+              local rShort = deal.rejectShort or (state.rejectedGaps and state.rejectedGaps[deal.item.id] and state.rejectedGaps[deal.item.id].short)
+              local rCode = deal.rejectCode or (state.rejectedGaps and state.rejectedGaps[deal.item.id] and state.rejectedGaps[deal.item.id].code)
+              if rShort and rShort ~= "" then
+                local clr = "|cff94a3b8"
+                if rCode == "OWNER_FIRST" or rCode == "OWNER_IN_BUY" then
+                  clr = "|cff38bdf8"
+                elseif rCode == "AUTOLIMIT" or rCode == "FIRST_TOO_BIG" or rCode == "QTY_LIMIT" then
+                  clr = "|cfffbbf24"
+                elseif rCode == "MARGIN" or rCode == "BUDGET" or rCode == "SAFE_PROFIT" then
+                  clr = "|cffff8a65"
+                end
+                row.totalText:SetText(clr .. rShort .. "|r")
+              else
+                local bTag = (deal.buysCount and deal.buysCount > 0) and string.format("|cff94a3b8купл:%d|r", deal.buysCount) or "|cff94a3b8тихо|r"
+                row.totalText:SetText(bTag)
+              end
             else
               row.qtyText:SetText("|cff64748b—|r")
               row.wallText:SetText("|cff64748b…|r")
@@ -2802,7 +3594,12 @@ function UI.RefreshDealList()
                 end
               end
             else
-              row.profText:SetText("|cff34d399+" .. NS.FormatMoneyPlain(deal.profitPerUnit) .. "|r")
+              local gmVal = deal.marginPct
+              if gmVal == nil and deal.sellPrice and deal.sellPrice > 0 and deal.profitPerUnit then
+                gmVal = deal.profitPerUnit / (deal.sellPrice * 0.95)
+              end
+              local gmTxt = (gmVal ~= nil) and (" " .. H.FormatMarginCompact(gmVal)) or ""
+              row.profText:SetText("|cff34d399+" .. NS.FormatMoneyPlain(deal.profitPerUnit) .. "|r" .. gmTxt)
               row.totalText:SetText("|cff4ade80+" .. NS.FormatMoneyPlain(deal.totalProfit or 0) .. "|r")
             end
           end
@@ -2826,11 +3623,13 @@ function H.UpdateSellDepositLine(explicitItemID, explicitQty, explicitTotalProfi
   end
   local dur = (state.db and state.db.sellDuration) or 2
   local durLbl = DURATION_LABELS[dur] or "8ч"
-  local inBag = (GetItemCountSafe and GetItemCountSafe(itemID, false)) or 0
+  local selQty, inBag = H.GetSelectedSellQty(itemID)
   local qty = explicitQty
   local totProf = explicitTotalProfit
   if (not qty or qty <= 0) then
-    if inBag > 0 then
+    if selQty > 0 then
+      qty = selQty
+    elseif inBag > 0 then
       qty = inBag
     else
       local entry = state.scannedData[itemID]
@@ -3338,12 +4137,12 @@ function UI.RefreshRightPanel()
     refs.rightSummary:SetPoint("TOPRIGHT", refs.rightPanel, "TOPRIGHT", -10, sumY)
   end
   if refs.buyBox then
-    if inStats then refs.buyBox:Hide() else refs.buyBox:Show() end
+    if inStats or inBag then refs.buyBox:Hide() else refs.buyBox:Show() end
     if not inBag then
       refs.buyBox:SetBackdropColor(0.05, 0.12, 0.10, 0.9)
       refs.buyBox:SetBackdropBorderColor(0.15, 0.45, 0.35, 0.9)
       if refs.buyHdr then
-        refs.buyHdr:SetText("|cff34d399ПОКУПКА (выбери вариант или жми Купить)|r")
+        refs.buyHdr:SetText("|cff34d399ПОКУПКА|r")
       end
       if refs.startBuyBtn and not state.pendingPurchase then
         refs.startBuyBtn:SetText("1. Купить")
@@ -3356,8 +4155,14 @@ function UI.RefreshRightPanel()
       refs.sellBox:Hide()
     else
       refs.sellBox:ClearAllPoints()
-      refs.sellBox:SetPoint("TOPLEFT", refs.rightPanel, "TOPLEFT", 8, -340)
-      refs.sellBox:SetPoint("TOPRIGHT", refs.rightPanel, "TOPRIGHT", -8, -340)
+      if inBag then
+        refs.sellBox:SetPoint("TOPLEFT", refs.rightPanel, "TOPLEFT", 8, -252)
+        refs.sellBox:SetPoint("TOPRIGHT", refs.rightPanel, "TOPRIGHT", -8, -252)
+      else
+        -- Привязываем строго к низу buyBox, чтобы sellBox НИКОГДА не наезжал на ПОКУПКУ!
+        refs.sellBox:SetPoint("TOPLEFT", refs.buyBox, "BOTTOMLEFT", 0, -6)
+        refs.sellBox:SetPoint("TOPRIGHT", refs.buyBox, "BOTTOMRIGHT", 0, -6)
+      end
       refs.sellBox:Show()
     end
   end
@@ -3458,7 +4263,26 @@ function UI.RefreshRightPanel()
       else
         refs.cancelLotBtn:SetText("Снять лот (Отмена)")
       end
-      refs.cancelLotBtn:SetEnabled(lot.status == 0 and remLots > 0 and state.isAHOpen)
+      -- Предупреждение о залоге (мягко, без блокировки — игрок всегда может снять свой лот!)
+      local minP = (an and an.minPrice) or (levels[1] and levels[1].price) or 0
+      local isOneCopper = H.IsFlatOneCopperItem(lot.id)
+      local canCancel, cancelWhy = true, nil
+      if isOneCopper then
+        canCancel = true
+        cancelWhy = "Залог всего 1 медь — можно снимать свободно."
+      elseif lot.status == 0 and NS.RiskGuard and NS.RiskGuard.CanCancelLot then
+        canCancel, cancelWhy = NS.RiskGuard.CanCancelLot(lot, minP, state.db)
+      end
+      refs.cancelLotBtn._cancelHint = cancelWhy
+      local allowClick = (lot.status == 0 and remLots > 0 and state.isAHOpen)
+      refs.cancelLotBtn:SetEnabled(allowClick)
+      if not allowClick then
+        refs.cancelLotBtn:SetBackdropColor(0.18, 0.20, 0.24, 0.9)
+      elseif canCancel then
+        refs.cancelLotBtn:SetBackdropColor(0.55, 0.16, 0.16, 1.0)
+      else
+        refs.cancelLotBtn:SetBackdropColor(0.48, 0.30, 0.10, 1.0)
+      end
     end
     local tailQty = (an and an.itemsAhead) or 0
     if refs.fillTailBtn then
@@ -3499,15 +4323,19 @@ function UI.RefreshRightPanel()
       burnedDeposits = 0, burnedCount = 0, realFlipNetPnl = 0,
     }
     local dg = model and model.digest or {}
-    local pLabel = (state.statsDays == 1 and "за 24 часа") or (state.statsDays == 7 and "за 7 дней") or "за всё время"
+    local pLabel = (state.statsDays == "today" and "сегодня (с 06:00)")
+      or (state.statsDays == 1 and "за 24 часа")
+      or (state.statsDays == 7 and "за 7 дней")
+      or "за всё время"
     refs.rightIcon:SetTexture(133784) -- иконка золотых монет
     refs.rightTitle:SetText("Итоги " .. pLabel)
     refs.openWoWBtn:Disable()
     refs.refreshOneBtn:Disable()
     if refs.bookHdr then refs.bookHdr:SetText("Сводка по журналу GapScanner:") end
 
-    -- Обновляем 3 карточки дайджеста сверху
-    if refs.digestCard1 then
+    -- Блок 4: 3 карточки Панели дисциплины сверху («Заморожено», «Сожжено депов сегодня», «Сделок / PnL дня»)
+    H.RefreshDisciplineState()
+    if refs.digestCard1 and not NS.RiskGuard then
       refs.digestCard1.hdr:SetText("|cff34d399ЛУЧШИЙ ФЛИП (" .. pLabel .. "):|r")
       if dg.bestFlip then
         refs.digestCard1.val:SetText(string.format(
@@ -3518,7 +4346,7 @@ function UI.RefreshRightPanel()
         refs.digestCard1.val:SetText("|cff94a3b8Пока нет плюсовых флипов|r")
       end
     end
-    if refs.digestCard2 then
+    if refs.digestCard2 and not NS.RiskGuard then
       refs.digestCard2.hdr:SetText("|cff38bdf8ТОП-ТОВАР ПО ПРИБЫЛИ:|r")
       if dg.topItemName and (dg.topItemPnl or 0) > 0 then
         refs.digestCard2.val:SetText(string.format(
@@ -3529,7 +4357,7 @@ function UI.RefreshRightPanel()
         refs.digestCard2.val:SetText("|cff94a3b8Копим статистику сделок...|r")
       end
     end
-    if refs.digestCard3 then
+    if refs.digestCard3 and not NS.RiskGuard then
       refs.digestCard3.hdr:SetText("|cffc084fcВИНРЕЙТ И ПОТЕРИ:|r")
       local wrTxt = string.format("|cffffffff%d%%|r (%d/%d в +)", dg.winRatePct or 0, dg.winCount or 0, dg.totalFlips or 0)
       local worstTxt = ""
@@ -3692,14 +4520,14 @@ function UI.RefreshRightPanel()
   if inBag then
     state.bagLastDemandTag = demandTag
     local myBuyUnit = H.GetKnownBuyPrice(itemID) or 0
-    local bestTail = H.ApplyBagTailUI(itemID, levels, bagCount, myBuyUnit, deal)
     local minP = levels[1] and levels[1].price or 0
-    if not bestTail then
-      refs.rightSummary:SetText(string.format(
-        "Спрос: %s\nМин. цена сейчас: %s (уровней: %d)\n|cff94a3b8Хвоста перед стеной нет — можно сразу выставлять ниже.|r",
-        demandTag, NS.FormatMoney(minP), #levels
-      ))
-    end
+    local buyLine = (myBuyUnit > 0)
+      and string.format("\nТвоя закупка: |cffffd100%s|r  •  В плюс (+5%%): |cff34d399%s|r", NS.FormatMoneyPlain(myBuyUnit), NS.FormatMoneyPlain(math.ceil((myBuyUnit * 1.05) / 0.95)))
+      or "\n|cff94a3b8Закупка не записана (фарм или старый лот).|r"
+    refs.rightSummary:SetText(string.format(
+      "Спрос: %s\nМин. цена на рынке сейчас: %s (уровней: %d)%s",
+      demandTag, NS.FormatMoney(minP), #levels, buyLine
+    ))
   elseif deal then
     local canAffordAll = (cash >= deal.totalCost)
     local cashNote = ""
@@ -3729,14 +4557,16 @@ function UI.RefreshRightPanel()
     elseif limitNote ~= "" then
       fairNote = "\n" .. limitNote
     end
+    local marginTag = H.FormatMarginText(deal.marginPct or ((deal.sellPrice and deal.sellPrice > 0) and (deal.profitPerUnit / (deal.sellPrice * 0.95)) or 0))
     refs.rightSummary:SetText(string.format(
-      "Спрос: %s%s\nВыкупить: |cffffffff%d шт|r на %s | Стена: %s\nЧистый плюс: |cff34d399+%s/шт|r  (Итого: |cff4ade80+%s|r)%s",
+      "Спрос: %s%s\nВыкупить: |cffffffff%d шт|r на %s | Стена: %s\nЧистый плюс: |cff34d399+%s/шт|r • %s (Итого: |cff4ade80+%s|r)%s",
       demandTag,
       cashNote,
       deal.buyQty,
       NS.FormatMoney(deal.totalCost),
       NS.FormatMoney(deal.sellPrice),
       NS.FormatMoneyPlain(deal.profitPerUnit),
+      marginTag,
       NS.FormatMoneyPlain(deal.totalProfit),
       fairNote
     ))
@@ -3748,17 +4578,21 @@ function UI.RefreshRightPanel()
     if not state.pendingPurchase then
       refs.buyQtyInput:SetText(tostring(defaultQty))
       refs.startBuyBtn:SetEnabled(cash >= deal.firstPrice and defaultQty > 0)
+      H.UpdateManualBuyQtyWarning()
     end
   else
     local minP = levels[1] and levels[1].price or 0
+    local rej = state.rejectedGaps and state.rejectedGaps[itemID]
+    local rejNote = (rej and rej.reason) and ("\n|cffff7849Отклонено: " .. rej.reason .. "|r") or ""
     refs.rightSummary:SetText(string.format(
-      "|cffffb347По текущим фильтрам дырки уже нет.|r\nМин. цена сейчас: %s (уровней: %d)",
-      NS.FormatMoney(minP), #levels
+      "|cffffb347По текущим фильтрам дырки уже нет.|r\nМин. цена сейчас: %s (уровней: %d)%s",
+      NS.FormatMoney(minP), #levels, rejNote
     ))
     H.UpdateBuyVariantButtons(nil, nil, 0)
     if not state.pendingPurchase then
       refs.buyQtyInput:SetText(levels[1] and tostring(levels[1].qty) or "0")
       refs.startBuyBtn:SetEnabled(minP > 0 and cash >= minP and not (levels[1] and levels[1].isOwner))
+      H.UpdateManualBuyQtyWarning()
     end
   end
 
@@ -3766,8 +4600,18 @@ function UI.RefreshRightPanel()
   refs.sellBagText:SetText(string.format("В сумке сейчас: |cffffffff%d шт|r", bagCount))
 
   local suggestedSellCopper = (deal and deal.sellPrice) or (levels[1] and levels[1].price) or 0
+  if inBag then
+    local smartP = H.PickSmartBagSellPrice(itemID, levels, H.GetKnownBuyPrice(itemID), deal)
+    if smartP and smartP > 0 then
+      suggestedSellCopper = smartP
+    end
+  end
 
-  -- Автопилот длительности (строго 2ч / 8ч; 24ч только по ручному клику!)
+  -- Авто-срок выставления (подсказка, не запрет: 1c ящики/задания -> 24ч, остальные -> 8ч; при смене товара пересчитывается, ручные кнопки 2ч/8ч/24ч работают всегда!)
+  if state.lastDurItemID ~= itemID then
+    state.lastDurItemID = itemID
+    state.userTouchedDuration = false
+  end
   if not state.userTouchedDuration then
     local calcQ = (bagCount > 0 and bagCount) or (deal and deal.buyQty) or 1
     local buyU = H.GetKnownBuyPrice(itemID)
@@ -3778,12 +4622,27 @@ function UI.RefreshRightPanel()
       expProf = buyU and (net - buyU * calcQ) or net
       if expProf <= 0 then expProf = nil end
     end
-    local autoDur = H.RecommendDuration2or8(itemID, calcQ, expProf, entry.item) or 1
+    local autoDur = H.RecommendDuration2or8(itemID, calcQ, expProf, entry.item) or 2
     if state.db.sellDuration ~= autoDur then
       state.db.sellDuration = autoDur
       H.UpdateDurationButtonsVisual()
     end
   end
+  if refs.sellQtyInput then
+    if bagCount <= 0 then
+      refs.sellQtyInput:SetText("0")
+      state.lastSellQtyItemID = itemID
+    elseif state.lastSellQtyItemID ~= itemID then
+      refs.sellQtyInput:SetText(tostring(bagCount))
+      state.lastSellQtyItemID = itemID
+    else
+      local curQ = tonumber(refs.sellQtyInput:GetText())
+      if not curQ or curQ <= 0 or curQ > bagCount then
+        refs.sellQtyInput:SetText(tostring(bagCount))
+      end
+    end
+  end
+  local activePostQty = H.GetSelectedSellQty(itemID)
   if suggestedSellCopper > 0 then
     -- В поле цены показываем в серебре с сотыми (например 13.00 = 13s 00c)
     refs.sellPriceInput:SetText(string.format("%.2f", suggestedSellCopper / 100))
@@ -3791,14 +4650,18 @@ function UI.RefreshRightPanel()
     refs.sellPriceInput:SetText("")
   end
   refs.sellPostBtn:SetEnabled(bagCount > 0 and suggestedSellCopper > 0)
+  if refs.sellProfitBtn then refs.sellProfitBtn:SetEnabled(bagCount > 0) end
+  if refs.sellQty10Btn then refs.sellQty10Btn:SetEnabled(bagCount > 0) end
+  if refs.sellQty20Btn then refs.sellQty20Btn:SetEnabled(bagCount > 0) end
+  if refs.sellQtyAllBtn then refs.sellQtyAllBtn:SetEnabled(bagCount > 0) end
   if refs.watchToggleBtn then
     local isW = state.db and state.db.watchlist and state.db.watchlist[itemID]
-    refs.watchToggleBtn:SetText(isW and "[*] Снайпер" or "[ ] Снайпер")
+    refs.watchToggleBtn:SetText(isW and "[*] Скальп" or "[ ] В Скальп")
     refs.watchToggleBtn:SetBackdropColor(isW and 0.36 or 0.12, isW and 0.28 or 0.16, isW and 0.08 or 0.22, 1.0)
     refs.watchToggleBtn:Show()
     refs.watchToggleBtn:Enable()
   end
-  H.UpdateSellDepositLine(itemID, (bagCount > 0 and bagCount) or (deal and deal.buyQty) or 1, deal and deal.totalProfit or nil)
+  H.UpdateSellDepositLine(itemID, (activePostQty > 0 and activePostQty) or (deal and deal.buyQty) or 1, deal and deal.totalProfit or nil)
 end
 
 -- Построить список товаров из выбранных категорий (+ A5 мягкий фильтр жизнеспособности и приоритет ликвидных сверху!)
@@ -3810,14 +4673,17 @@ function H.BuildSelectedItemList()
   local list = {}
   local skipped = 0
   local seen = {}
+  local verifiedOnly = (state.gapsChipMode == "verified")
   for _, cat in ipairs(NS.Catalog.Categories) do
-    if state.db.categories[cat.key] then
+    if verifiedOnly or state.db.categories[cat.key] then
       for _, it in ipairs(cat.items) do
         if not seen[it.id] then
           seen[it.id] = true
+          local inVerified = (not verifiedOnly) or (state.db.watchlist and state.db.watchlist[it.id] and true or false)
+          local stopped = (NS.RiskGuard and NS.RiskGuard.IsStopped) and NS.RiskGuard.IsStopped(state.db, it.id) or false
           local notViable = not H.IsViableItem(it, cfg.minProfitCopper)
           local tooCheap = skipCheap and ((H.GetEffectiveRefPrice(it) or 0) > 0 and (H.GetEffectiveRefPrice(it) or 0) < 50)
-          if (onlyHot and not H.IsHotItem(it)) or notViable or tooCheap then
+          if (not inVerified) or stopped or ((not verifiedOnly) and ((onlyHot and not H.IsHotItem(it)) or notViable or tooCheap)) then
             skipped = skipped + 1
           else
             table.insert(list, it)
@@ -3877,6 +4743,7 @@ function H.StartFullScan()
     H.SetStatus("Сначала подойди к аукционисту и открой аукцион!", 1.0, 0.4, 0.4)
     return
   end
+  H.RefreshDisciplineState()
 
   state.viewMode = "gaps"
   state.sortKey = "smart"
@@ -3932,7 +4799,16 @@ function H.StartFullScan()
           NS.Match3.SetScanStatus(string.format("Скан остановлен • Дырок: %d", #state.deals))
         end
       else
-        H.SetStatus(string.format("Готово! Проверено %d товаров%s • Найдено дырок: %d", totalCount, skipNote, #state.deals), 0.2, 0.9, 0.55)
+        local addedNote = ""
+        if state.db and state.db.autoFeedScalpFromScan ~= false and NS.Sniper and NS.Sniper.MergeFromScan and #state.deals > 0 then
+          local wMax = (state.db and tonumber(state.db.watchlistMax)) or 25
+          local addedCnt, totW = NS.Sniper.MergeFromScan(state.db, state.deals, wMax, 5)
+          if refs.updateSniperVisualFn then refs.updateSniperVisualFn() end
+          if addedCnt > 0 then
+            addedNote = string.format(" • В «Скальпинг» +%d (всего %d)", addedCnt, totW)
+          end
+        end
+        H.SetStatus(string.format("Готово! Проверено %d товаров%s • Найдено дырок: %d%s", totalCount, skipNote, #state.deals, addedNote), 0.2, 0.9, 0.55)
         if NS.Match3 and NS.Match3.SetScanStatus then
           NS.Match3.SetScanStatus(string.format("|cff34d399Скан готов! Найдено дырок: %d|r", #state.deals))
         end
@@ -4623,29 +5499,9 @@ local function BuildMainUI()
   refs.moneyText = mainFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   refs.moneyText:SetPoint("RIGHT", scaleMinusBtn, "LEFT", -14, 0)
 
-  -- Кнопка обычного встроенного калькулятора в шапке окна (видна на «Скупке» и удобна всегда под рукой)
-  refs.calcBtn = H.CreateFlatButton(mainFrame, 92, 22, "Калькулятор", 0.12, 0.22, 0.32)
-  refs.calcBtn:SetPoint("RIGHT", refs.moneyText, "LEFT", -14, 0)
-  refs.calcBtn:SetScript("OnClick", function()
-    if NS.Calculator and NS.Calculator.Toggle then
-      NS.Calculator.Toggle(mainFrame, state.db)
-    end
-  end)
-  refs.calcBtn:SetScript("OnEnter", function(self)
-    self:SetBackdropBorderColor(0.0, 0.9, 1.0, 1.0)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:AddLine("Встроенный калькулятор", 0.0, 0.9, 1.0)
-    GameTooltip:AddLine("Обычный удобный калькулятор прямо поверх игры (+ − × ÷ %).", 0.9, 0.9, 0.9)
-    GameTooltip:Show()
-  end)
-  refs.calcBtn:SetScript("OnLeave", function(self)
-    self:SetBackdropBorderColor(0.28, 0.35, 0.44, 1.0)
-    GameTooltip:Hide()
-  end)
-
-  -- Кнопка быстрого отката на стандартный аукцион WoW (как «WoW UI» в TSM)
-  refs.wowUiBtn = H.CreateFlatButton(mainFrame, 68, 22, "WoW AH", 0.34, 0.24, 0.10)
-  refs.wowUiBtn:SetPoint("RIGHT", refs.calcBtn, "LEFT", -6, 0)
+  -- Кнопка быстрого отката на стандартный аукцион WoW (чистая шапка без «Лимитов» и лишних меню!)
+  refs.wowUiBtn = H.CreateFlatButton(mainFrame, 66, 22, "WoW AH", 0.34, 0.24, 0.10)
+  refs.wowUiBtn:SetPoint("RIGHT", refs.moneyText, "LEFT", -12, 0)
   refs.wowUiBtn:SetScript("OnClick", function()
     mainFrame:Hide()
     H.RestoreBlizzardAH()
@@ -4663,23 +5519,27 @@ local function BuildMainUI()
     GameTooltip:Hide()
   end)
 
-  -- Кнопка мини-игры «3 в ряд» на странице «Скупка» (чтобы скоротать время, пока идёт скан!)
-  refs.match3Btn = H.CreateFlatButton(mainFrame, 68, 22, "3 в ряд", 0.28, 0.16, 0.40)
-  refs.match3Btn:SetPoint("RIGHT", refs.wowUiBtn, "LEFT", -6, 0)
-  refs.match3Btn:SetScript("OnClick", function()
-    if NS.Match3 and NS.Match3.Toggle then
-      NS.Match3.Toggle()
-    end
+  -- Кнопка «Спокойный режим» в шапке (возврат к лучшему широкому скану в один клик!)
+  refs.calmModeBtn = H.CreateFlatButton(mainFrame, 124, 22, "Спокойный режим", 0.08, 0.46, 0.34)
+  refs.calmModeBtn:SetPoint("RIGHT", refs.wowUiBtn, "LEFT", -8, 0)
+  refs.calmModeBtn:SetScript("OnClick", function()
+    H.ApplyCalmMode()
   end)
-  refs.match3Btn:SetScript("OnEnter", function(self)
-    self:SetBackdropBorderColor(0.0, 0.9, 1.0, 1.0)
+  refs.calmModeBtn:SetScript("OnEnter", function(self)
+    self:SetBackdropBorderColor(0.25, 0.95, 0.65, 1.0)
     GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:AddLine("Мини-игра «3 в ряд» (Самоцветы АН)", 0.78, 0.55, 1.0)
-    GameTooltip:AddLine("Собирай камни, пока сканер в фоне ищет дырки стакана!", 0.9, 0.9, 0.9)
-    GameTooltip:AddLine("Внизу игры виден живой прогресс скана.", 0.65, 0.85, 1.0)
+    GameTooltip:AddLine("Спокойный режим (лучший режим 29.11)", 0.25, 0.95, 0.65)
+    GameTooltip:AddLine("Широкий скан • запас 10% • бюджет 5g • до 25 шт", 1.0, 0.92, 0.45)
+    GameTooltip:AddLine(" ")
+    GameTooltip:AddLine("Применяет разом и сохраняет:", 0.85, 0.9, 0.95)
+    GameTooltip:AddLine("• Профит >= 2s и запас >= 10% от цены продажи", 0.85, 0.9, 0.95)
+    GameTooltip:AddLine("• Бюджет <= 5g, до 25 шт, Авто-лимит, Ходовые, Без мелочи, Без хаёв", 0.85, 0.9, 0.95)
+    GameTooltip:AddLine("• 5 категорий: Ящики, Руда, Химия, Травы, Еда/Баффы", 0.85, 0.9, 0.95)
+    GameTooltip:AddLine("• Авто-срок: ящики/задания (1c) -> 24ч, остальные -> 8ч", 0.85, 0.9, 0.95)
+    GameTooltip:AddLine("Никаких блокировок — все решения принимаешь ты!", 0.35, 0.95, 0.60)
     GameTooltip:Show()
   end)
-  refs.match3Btn:SetScript("OnLeave", function(self)
+  refs.calmModeBtn:SetScript("OnLeave", function(self)
     self:SetBackdropBorderColor(0.28, 0.35, 0.44, 1.0)
     GameTooltip:Hide()
   end)
@@ -4734,6 +5594,7 @@ local function BuildMainUI()
       btnAllCats:SetBackdropColor(0.14, 0.22, 0.30, 1.0)
     end
   end
+  refs.updateAllCatsBtnFn = UpdateAllCatsButtonLabel
 
   for idx, cat in ipairs(NS.Catalog.Categories) do
     local col = (idx - 1) % 4
@@ -4759,6 +5620,7 @@ local function BuildMainUI()
   -- Переключатель «Все / Снять все» + A5 кнопка «Безопасный набор» (Ящики + Распыл) + B2 «Снайпер»
   btnAllCats:SetPoint("TOPRIGHT", catBar, "TOPRIGHT", -14, -4)
   btnAllCats:SetScript("OnClick", function()
+    state.gapsChipMode = "all"
     local target = not AreAllCatsChecked()
     for _, cat in ipairs(NS.Catalog.Categories) do
       state.db.categories[cat.key] = target
@@ -4780,26 +5642,49 @@ local function BuildMainUI()
   end)
   UpdateAllCatsButtonLabel()
 
-  local btnSafeCats = H.CreateFlatButton(catBar, 96, 22, "Безопасный", 0.08, 0.34, 0.28)
-  btnSafeCats:SetPoint("RIGHT", btnAllCats, "LEFT", -6, 0)
+  -- S3: Чипы «Проверенные» | «Безопасный набор» | «Все» в «Скупке»
+  local btnSafeCats = H.CreateFlatButton(catBar, 114, 22, "Безопасный набор", 0.08, 0.36, 0.28)
+  btnSafeCats:SetPoint("RIGHT", btnAllCats, "LEFT", -5, 0)
   btnSafeCats:SetScript("OnClick", function()
+    state.gapsChipMode = "safe"
+    local safeSet = { crates = true, ore = true, consumables = true, herbs = true, food_buffs = true }
     for _, cat in ipairs(NS.Catalog.Categories) do
-      local on = (cat.key == "crates" or cat.key == "enchant")
+      local on = safeSet[cat.key] and true or false
       state.db.categories[cat.key] = on
       if catCheckboxes[cat.key] then catCheckboxes[cat.key]:SetChecked(on) end
     end
     UpdateAllCatsButtonLabel()
     H.RebuildDealsAndRefresh()
-    H.SetStatus("Выбран «Безопасный набор»: Ящики (депозит 1c) + Распыл!", 0.25, 0.95, 0.55)
+    H.SetStatus("5 категорий широкого скана: Ящики + Руда + Химия + Травы + Еда/Баффы!", 0.25, 0.95, 0.55)
   end)
   btnSafeCats:SetScript("OnEnter", function(self)
     self:SetBackdropBorderColor(0.0, 0.9, 1.0, 1.0)
     GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-    GameTooltip:AddLine("Безопасный набор категорий", 0.25, 0.95, 0.55)
-    GameTooltip:AddLine("Включает только Ящики (депозит 1c) и Распыл — минимум риска по залогам!", 0.9, 0.9, 0.9)
+    GameTooltip:AddLine("Набор широкого скана (5 категорий)", 0.25, 0.95, 0.55)
+    GameTooltip:AddLine("Включает 5 лучших категорий: Ящики, Руда/Камни, Химия, Травы, Еда/Баффы.", 0.9, 0.9, 0.9)
+    GameTooltip:AddLine("Полный круг скана — около 150–200 товаров (3–4 минуты)!", 0.75, 0.88, 1.0)
     GameTooltip:Show()
   end)
   btnSafeCats:SetScript("OnLeave", function(self)
+    self:SetBackdropBorderColor(0.28, 0.35, 0.44, 1.0)
+    GameTooltip:Hide()
+  end)
+
+  local btnVerifiedChip = H.CreateFlatButton(catBar, 88, 22, "Проверенные", 0.46, 0.30, 0.06)
+  btnVerifiedChip:SetPoint("RIGHT", btnSafeCats, "LEFT", -5, 0)
+  btnVerifiedChip:SetScript("OnClick", function()
+    state.gapsChipMode = "verified"
+    H.RebuildDealsAndRefresh()
+    H.SetStatus("Чип «Проверенные»: сканирую и показываю ТОЛЬКО твой список из «Скальпа»!", 1.0, 0.85, 0.25)
+  end)
+  btnVerifiedChip:SetScript("OnEnter", function(self)
+    self:SetBackdropBorderColor(1.0, 0.85, 0.25, 1.0)
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    GameTooltip:AddLine("Чип «Проверенные» (вотчлист)", 1.0, 0.85, 0.25)
+    GameTooltip:AddLine("Ограничивает скан в «Скупке» твоими проверенными кормильцами.", 0.9, 0.9, 0.9)
+    GameTooltip:Show()
+  end)
+  btnVerifiedChip:SetScript("OnLeave", function(self)
     self:SetBackdropBorderColor(0.28, 0.35, 0.44, 1.0)
     GameTooltip:Hide()
   end)
@@ -4853,28 +5738,37 @@ local function BuildMainUI()
     end
     if refs.sniperAutoBtn then
       if state.sniperRunning then
-        refs.sniperAutoBtn:SetText("Стоп Авто")
+        if state.sniperLastLapSec then
+          refs.sniperAutoBtn:SetText(string.format("Стоп (круг %dс)", state.sniperLastLapSec))
+        else
+          refs.sniperAutoBtn:SetText("Стоп Авто")
+        end
         refs.sniperAutoBtn:SetBackdropColor(0.65, 0.18, 0.18, 1.0)
       else
-        refs.sniperAutoBtn:SetText(string.format("Авто (%dс)", state.db.sniperInterval or 15))
+        if state.sniperLastLapSec then
+          refs.sniperAutoBtn:SetText(string.format("Авто (круг %dс)", state.sniperLastLapSec))
+        else
+          refs.sniperAutoBtn:SetText("Авто")
+        end
         refs.sniperAutoBtn:SetBackdropColor(0.46, 0.30, 0.06, 1.0)
       end
     end
     if sideTabBtns and sideTabBtns.sniper and sideTabBtns.sniper.label then
       local clr = (state.viewMode == "sniper") and "|cffffffff" or "|cffffd100"
-      sideTabBtns.sniper.label:SetText(string.format("%sСнайпер (%d)|r", clr, cnt))
+      sideTabBtns.sniper.label:SetText(string.format("%sСкальп (%d)|r", clr, cnt))
     end
   end
 
   local function StopSniper(silent)
     state.sniperRunning = false
+    state.sniperBusy = false
     if state.sniperTicker then
       state.sniperTicker:Cancel()
       state.sniperTicker = nil
     end
     UpdateSniperBtnVisual()
     if not silent then
-      H.SetStatus("Режим «Снайпер» остановлен.", 1.0, 0.82, 0.35)
+      H.SetStatus("Режим «Скальпинг» остановлен.", 1.0, 0.82, 0.35)
     end
   end
   refs.stopSniperFn = StopSniper
@@ -4886,98 +5780,167 @@ local function BuildMainUI()
       return
     end
     if state.pendingPurchase then return end
-    H.EnsureCatalogMaps()
-    local ids = {}
-    for iid, on in pairs(state.db.watchlist or {}) do
-      if on and type(iid) == "number" and iid > 0 then
-        table.insert(ids, iid)
+    local nowT = (GetTime and GetTime()) or time()
+    -- Страховка от зависания коллбэка ScanSingle (> 3 сек)
+    if state.sniperBusy and (nowT - (state.sniperBusySince or 0)) > 3 then
+      state.sniperBusy = false
+    end
+    if state.sniperBusy then return end
+    -- scalpIntervalSec = минимальная пауза между товарами (0..5с, дефолт 0)
+    local minGap = math.max(0, math.min(5, tonumber(state.db.scalpIntervalSec) or 0))
+    if (nowT - (state.sniperLastDone or 0)) < minGap then return end
+    if C_AuctionHouse and C_AuctionHouse.IsThrottledMessageSystemReady then
+      local okReady, isReady = pcall(C_AuctionHouse.IsThrottledMessageSystemReady)
+      if okReady and isReady == false then
+        return
       end
     end
+    H.EnsureCatalogMaps()
+    -- Очередь по реальным покупкам (NS.Sniper.GetOrderedIds), медленные (rate < 60) идут после быстрых (п.3)
+    local ordered = (NS.Sniper and NS.Sniper.GetOrderedIds) and NS.Sniper.GetOrderedIds(state.db) or {}
+    local fastIds, slowIds = {}, {}
+    local function PushIdBySpeed(iid)
+      local stopped = NS.RiskGuard and NS.RiskGuard.IsStopped and NS.RiskGuard.IsStopped(state.db, iid)
+      if stopped then return end
+      local meta = idToItemCache and idToItemCache[iid]
+      local rVal = (meta and tonumber(meta.rate)) or 0
+      if rVal > 0 and rVal < 60 then
+        table.insert(slowIds, iid)
+      else
+        table.insert(fastIds, iid)
+      end
+    end
+    for _, iid in ipairs(ordered) do
+      PushIdBySpeed(iid)
+    end
+    if (#fastIds + #slowIds) == 0 then
+      local fb = {}
+      for iid, on in pairs(state.db.watchlist or {}) do
+        if on and type(iid) == "number" and iid > 0 then
+          table.insert(fb, iid)
+        end
+      end
+      table.sort(fb)
+      for _, iid in ipairs(fb) do
+        PushIdBySpeed(iid)
+      end
+    end
+    local ids = {}
+    for _, iid in ipairs(fastIds) do table.insert(ids, iid) end
+    for _, iid in ipairs(slowIds) do table.insert(ids, iid) end
     if #ids == 0 then
       StopSniper(true)
-      H.SetStatus("Вотчлист пуст — добавь товары кнопкой «В Снайпер» справа!", 1.0, 0.78, 0.30)
+      H.SetStatus("Вотчлист пуст — добавь товары в «Скальпинг»!", 1.0, 0.78, 0.30)
       return
     end
-    table.sort(ids)
     state.sniperIdx = (state.sniperIdx % #ids) + 1
-    local iid = ids[state.sniperIdx]
+    -- Замер фактического времени полного круга между проходами idx == 1
+    if state.sniperIdx == 1 then
+      if (state.sniperLapStart or 0) > 0 and (state.sniperLapTicks or 0) > 0 then
+        state.sniperLastLapSec = math.max(1, math.floor((nowT - state.sniperLapStart) + 0.5))
+        state.sniperLapStart = nowT
+        wipe(state.sniperLapDeals)
+        wipe(state.sniperLapRejects)
+        UpdateSniperBtnVisual()
+      else
+        state.sniperLapStart = nowT
+      end
+    end
+    state.sniperLapTicks = (state.sniperLapTicks or 0) + 1
+    local curIdx = state.sniperIdx
+    local curTotal = #ids
+    local iid = ids[curIdx]
     local it = (idToItemCache and idToItemCache[iid]) or { id = iid, name = (idToNameCache and idToNameCache[iid]) or ("Предмет #" .. iid), cat = "crates" }
+    state.sniperBusy = true
+    state.sniperBusySince = nowT
     NS.Scanner.ScanSingle(it, function(item, levels)
+      state.sniperBusy = false
+      state.sniperLastDone = (GetTime and GetTime()) or time()
       if not state.sniperRunning then return end
       state.scannedData[item.id] = { item = item, levels = levels }
       H.RecordPriceHistory(item.id, levels)
       local cfg = H.GetCurrentConfig()
-      local deal = NS.Analyzer.AnalyzeOrderBook(levels, H.BuildItemAnalyzeConfig(item, cfg, false))
+      local deal, rej = NS.Analyzer.AnalyzeOrderBook(levels, H.BuildItemAnalyzeConfig(item, cfg, false))
+      if rej and rej.reason then
+        state.rejectedGaps[item.id] = rej
+      else
+        state.rejectedGaps[item.id] = nil
+      end
+      local lapSec = state.sniperLastLapSec or math.max(1, math.floor((((GetTime and GetTime()) or time()) - (state.sniperLapStart or nowT)) + 0.5))
       if deal and deal.profitPerUnit >= cfg.minProfitCopper then
+        state.sniperLapDeals[item.id] = true
+        state.sniperLapRejects[item.id] = nil
+        local dCnt, rCnt, topStr = H.FormatSniperLapSummary()
         if PlaySound then
           pcall(PlaySound, (SOUNDKIT and SOUNDKIT.AUCTION_WINDOW_OPEN) or 5274, "Master")
         end
         FlashToggleButton()
         H.SetStatus(string.format(
-          "СНАЙПЕР ПОЙМАЛ: %s — купить %d шт (+%s/шт, +%s итого)!",
-          item.name, deal.buyQty, NS.FormatMoneyPlain(deal.profitPerUnit), NS.FormatMoneyPlain(deal.totalProfit)
+          "СКАЛЬП ПОЙМАЛ: %s (+%s/шт, +%s) • круг %dс • %d/%d • сделок %d • отказов %d%s",
+          item.name, NS.FormatMoneyPlain(deal.profitPerUnit), NS.FormatMoneyPlain(deal.totalProfit),
+          lapSec, curIdx, curTotal, dCnt, rCnt, topStr
         ), 0.25, 1.0, 0.55)
         if state.viewMode == "gaps" or state.viewMode == "sniper" then
           H.RebuildDealsAndRefresh()
         end
       else
+        state.sniperLapDeals[item.id] = nil
+        state.sniperLapRejects[item.id] = (rej and rej.short) or "нет дырки"
+        local dCnt, rCnt, topStr = H.FormatSniperLapSummary()
         if state.viewMode == "sniper" then
           H.RebuildDealsAndRefresh()
         end
-        H.SetStatus(string.format("Снайпер [%d/%d]: %s — пока пусто (след. через %dс)", state.sniperIdx, #ids, item.name, state.db.sniperInterval or 15), 0.85, 0.78, 0.45)
+        H.SetStatus(string.format(
+          "круг %dс • %d/%d • сделок %d • отказов %d%s",
+          lapSec, curIdx, curTotal, dCnt, rCnt, topStr
+        ), 0.85, 0.78, 0.45)
       end
     end)
   end
 
   local function StartSniper()
     if not state.isAHOpen then
-      H.SetStatus("Открой аукцион у аукциониста, чтобы запустить «Снайпер»!", 1.0, 0.4, 0.4)
+      H.SetStatus("Открой аукцион у аукциониста, чтобы запустить «Скальпинг»!", 1.0, 0.4, 0.4)
       return
     end
     if CountWatchlist() == 0 then
-      H.SetStatus("Добавь товары в избранное (кнопка «В Снайпер» справа), затем запускай!", 1.0, 0.78, 0.30)
+      H.SetStatus("Добавь товары в вотчлист (звёздочка или «Живой ТОП-25»), затем запускай!", 1.0, 0.78, 0.30)
       return
     end
-    local sec = tonumber(refs.sniperSecInput and refs.sniperSecInput:GetText()) or state.db.sniperInterval or 15
-    sec = math.max(5, math.min(60, math.floor(sec)))
+    local sec = tonumber(state.db.scalpIntervalSec)
+    if sec == nil then sec = 0 end
+    sec = math.max(0, math.min(5, math.floor(sec)))
+    state.db.scalpIntervalSec = sec
     state.db.sniperInterval = sec
     if refs.sniperSecInput then refs.sniperSecInput:SetText(tostring(sec)) end
+    if refs.sniperSec2 then refs.sniperSec2:SetText(tostring(sec)) end
 
     StopSniper(true)
     state.sniperRunning = true
+    state.sniperBusy = false
+    state.sniperBusySince = 0
+    state.sniperLastDone = 0
+    state.sniperIdx = 0
+    state.sniperLapStart = 0
+    state.sniperLapTicks = 0
+    wipe(state.sniperLapDeals)
+    wipe(state.sniperLapRejects)
     UpdateSniperBtnVisual()
-    H.SetStatus(string.format("Снайпер запущен (%d товаров, интервал %dс) — батч-скан не сбрасывается!", CountWatchlist(), sec), 1.0, 0.85, 0.25)
+    H.SetStatus(string.format("Скальпинг запущен (%d товаров, мин. пауза %dс) — пауза при покупке с авторезюмом!", CountWatchlist(), sec), 1.0, 0.85, 0.25)
     SniperTick()
     if C_Timer and C_Timer.NewTicker then
-      state.sniperTicker = C_Timer.NewTicker(sec, SniperTick)
+      state.sniperTicker = C_Timer.NewTicker(0.25, SniperTick)
     end
   end
 
-  refs.sniperSecInput = H.CreateInputBox(catBar, 28, 22, tostring(state.db.sniperInterval or 15))
-  refs.sniperSecInput:SetPoint("RIGHT", btnSafeCats, "LEFT", -6, 0)
-  refs.sniperSecInput:SetScript("OnEnterPressed", function(self)
-    self:ClearFocus()
-    local v = tonumber(self:GetText())
-    if v then
-      state.db.sniperInterval = math.max(5, math.min(60, math.floor(v)))
-      self:SetText(tostring(state.db.sniperInterval))
-    end
-  end)
+  -- Дублирующую кнопку «Снайпер» в «Скупке» скрываем (для этого есть отдельная вкладка «Скальп» справа!)
+  refs.sniperSecInput = H.CreateInputBox(catBar, 28, 22, tostring(state.db.scalpIntervalSec or state.db.sniperInterval or 15))
+  refs.sniperSecInput:SetPoint("RIGHT", btnVerifiedChip, "LEFT", -6, 0)
+  refs.sniperSecInput:Hide()
 
   refs.sniperBtn = H.CreateFlatButton(catBar, 90, 22, "Снайпер (0)", 0.38, 0.26, 0.08)
   refs.sniperBtn:SetPoint("RIGHT", refs.sniperSecInput, "LEFT", -3, 0)
-  refs.sniperBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-  refs.sniperBtn:SetScript("OnClick", function(_, btn)
-    if btn == "RightButton" then
-      if SwitchPage then SwitchPage("sniper") end
-      return
-    end
-    if state.sniperRunning then
-      StopSniper(false)
-    else
-      StartSniper()
-    end
-  end)
+  refs.sniperBtn:Hide()
   refs.startSniperFn = StartSniper
   refs.sniperBtn:SetScript("OnEnter", function(self)
     self:SetBackdropBorderColor(0.0, 0.9, 1.0, 1.0)
@@ -5005,6 +5968,7 @@ local function BuildMainUI()
   skipLbl:SetText("Без мелочи")
   skipCb:SetScript("OnClick", function(self)
     state.db.skipCheap = self:GetChecked() and true or false
+    if H.UpdateCalmCaption then H.UpdateCalmCaption() end
   end)
   skipCb:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_LEFT")
@@ -5049,12 +6013,12 @@ local function BuildMainUI()
   local px = 122
   local presets = {
     { silver = 1, label = "1s", w = 28 },
+    { silver = 2, label = "2s", w = 28 },
     { silver = 3, label = "3s", w = 28 },
     { silver = 5, label = "5s", w = 28 },
     { silver = 10, label = "10s", w = 31 },
     { silver = 20, label = "20s", w = 31 },
     { silver = 50, label = "50s", w = 31 },
-    { silver = 100, label = "1g", w = 30 },
   }
   for _, pr in ipairs(presets) do
     local pbtn = H.CreateFlatButton(buyFilterBar, pr.w, 22, pr.label, 0.12, 0.15, 0.20)
@@ -5063,59 +6027,110 @@ local function BuildMainUI()
       state.db.minProfitSilver = pr.silver
       refs.minProfitInput:SetText(tostring(pr.silver))
       H.UpdatePresetButtonsVisual()
+    if H.UpdateCalmCaption then H.UpdateCalmCaption() end
       H.RebuildDealsAndRefresh()
     end)
     profitPresetBtns[pr.silver] = pbtn
     px = px + pr.w + 3
   end
 
-  refs.minProfitInput = H.CreateInputBox(buyFilterBar, 38, 22, tostring(state.db.minProfitSilver or 5))
-  refs.minProfitInput:SetPoint("TOPLEFT", buyFilterBar, "TOPLEFT", px + 3, -4)
-  refs.minProfitInput:SetScript("OnEnterPressed", function(self)
-    self:ClearFocus()
+  refs.minProfitInput = H.CreateInputBox(buyFilterBar, 34, 22, tostring(state.db.minProfitSilver or 5))
+  refs.minProfitInput:SetPoint("TOPLEFT", buyFilterBar, "TOPLEFT", px + 2, -4)
+  local function ApplyMinProfitInput(self)
     local v = tonumber(self:GetText())
-    if v and v >= 0 then
+    if v and v >= 0 and state.db.minProfitSilver ~= v then
       state.db.minProfitSilver = v
       H.UpdatePresetButtonsVisual()
+    if H.UpdateCalmCaption then H.UpdateCalmCaption() end
       H.RebuildDealsAndRefresh()
     end
+  end
+  refs.minProfitInput:SetScript("OnEnterPressed", function(self)
+    self:ClearFocus()
+    ApplyMinProfitInput(self)
   end)
+  refs.minProfitInput:SetScript("OnEditFocusLost", ApplyMinProfitInput)
   local sUnit = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  sUnit:SetPoint("LEFT", refs.minProfitInput, "RIGHT", 3, 0)
+  sUnit:SetPoint("LEFT", refs.minProfitInput, "RIGHT", 2, 0)
   sUnit:SetText("s")
 
-  local budLbl = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  budLbl:SetPoint("TOPLEFT", buyFilterBar, "TOPLEFT", 418, -9)
-  budLbl:SetText("Бюджет <=")
+  -- Запас по марже % (фильтр отображения, НЕ блокирует кнопку «Купить», дефолт 10%)
+  local pctLbl = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  pctLbl:SetPoint("LEFT", sUnit, "RIGHT", 8, 0)
+  pctLbl:SetText("Запас>=")
 
-  refs.maxBudgetInput = H.CreateInputBox(buyFilterBar, 40, 22, tostring(state.db.maxBudgetGold or 10))
-  refs.maxBudgetInput:SetPoint("LEFT", budLbl, "RIGHT", 4, 0)
-  refs.maxBudgetInput:SetScript("OnEnterPressed", function(self)
-    self:ClearFocus()
+  refs.minMarginPctInput = H.CreateInputBox(buyFilterBar, 30, 22, tostring(state.db.minProfitPct ~= nil and state.db.minProfitPct or 10))
+  refs.minMarginPctInput:SetPoint("LEFT", pctLbl, "RIGHT", 3, 0)
+  local function ApplyMarginPctInput(self)
     local v = tonumber(self:GetText())
     if v and v >= 0 then
+      local cl = math.min(95, math.floor(v + 0.5))
+      self:SetText(tostring(cl))
+      if state.db.minProfitPct ~= cl then
+        state.db.minProfitPct = cl
+        H.RebuildDealsAndRefresh()
+      end
+    end
+  end
+  refs.minMarginPctInput:SetScript("OnEnterPressed", function(self)
+    self:ClearFocus()
+    ApplyMarginPctInput(self)
+  end)
+  refs.minMarginPctInput:SetScript("OnEditFocusLost", ApplyMarginPctInput)
+  refs.minMarginPctInput:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Минимальный запас по марже (дефолт: 10%)", 0.0, 0.9, 1.0)
+    GameTooltip:AddLine("На дешёвых товарах работает мин. серебро (2s), на дорогих — 10% от цены продажи:", 0.9, 0.9, 0.9)
+    GameTooltip:AddLine("отсекает тонкие дырки 1–3%, которые умирают пока идёшь до почты!", 1.0, 0.75, 0.35)
+    GameTooltip:AddLine("Фильтр только скрывает слабые сделки из списка и НЕ блокирует покупку.", 0.35, 0.95, 0.60)
+    GameTooltip:AddLine("0 = отключить проверку % (только серебро).", 0.7, 0.8, 0.9)
+    GameTooltip:Show()
+  end)
+  refs.minMarginPctInput:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  local pctUnit = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  pctUnit:SetPoint("LEFT", refs.minMarginPctInput, "RIGHT", 2, 0)
+  pctUnit:SetText("%")
+
+  local budLbl = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  budLbl:SetPoint("LEFT", pctUnit, "RIGHT", 10, 0)
+  budLbl:SetText("Бюджет<=")
+
+  refs.maxBudgetInput = H.CreateInputBox(buyFilterBar, 36, 22, tostring(state.db.maxBudgetGold or 10))
+  refs.maxBudgetInput:SetPoint("LEFT", budLbl, "RIGHT", 3, 0)
+  local function ApplyMaxBudgetInput(self)
+    local v = tonumber(self:GetText())
+    if v and v >= 0 and state.db.maxBudgetGold ~= v then
       state.db.maxBudgetGold = v
       H.RebuildDealsAndRefresh()
     end
+  end
+  refs.maxBudgetInput:SetScript("OnEnterPressed", function(self)
+    self:ClearFocus()
+    ApplyMaxBudgetInput(self)
   end)
+  refs.maxBudgetInput:SetScript("OnEditFocusLost", ApplyMaxBudgetInput)
   local gUnit = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  gUnit:SetPoint("LEFT", refs.maxBudgetInput, "RIGHT", 4, 0)
-  gUnit:SetText("g (0=все)")
+  gUnit:SetPoint("LEFT", refs.maxBudgetInput, "RIGHT", 2, 0)
+  gUnit:SetText("g")
 
   local qtyLbl = buyFilterBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  qtyLbl:SetPoint("TOPLEFT", buyFilterBar, "TOPLEFT", 582, -9)
-  qtyLbl:SetText("Макс. шт:")
+  qtyLbl:SetPoint("LEFT", gUnit, "RIGHT", 8, 0)
+  qtyLbl:SetText("Макс:")
 
-  refs.maxQtyInput = H.CreateInputBox(buyFilterBar, 38, 22, tostring(state.db.maxBuyQty or 40))
-  refs.maxQtyInput:SetPoint("LEFT", qtyLbl, "RIGHT", 4, 0)
-  refs.maxQtyInput:SetScript("OnEnterPressed", function(self)
-    self:ClearFocus()
+  refs.maxQtyInput = H.CreateInputBox(buyFilterBar, 34, 22, tostring(state.db.maxBuyQty or 40))
+  refs.maxQtyInput:SetPoint("LEFT", qtyLbl, "RIGHT", 3, 0)
+  local function ApplyMaxQtyInput(self)
     local v = tonumber(self:GetText())
-    if v and v >= 0 then
+    if v and v >= 0 and state.db.maxBuyQty ~= v then
       state.db.maxBuyQty = v
       H.RebuildDealsAndRefresh()
     end
+  end
+  refs.maxQtyInput:SetScript("OnEnterPressed", function(self)
+    self:ClearFocus()
+    ApplyMaxQtyInput(self)
   end)
+  refs.maxQtyInput:SetScript("OnEditFocusLost", ApplyMaxQtyInput)
 
   local autoLimitCb = CreateFrame("CheckButton", nil, buyFilterBar, "UICheckButtonTemplate")
   refs.autoLimitCb = autoLimitCb
@@ -5180,11 +6195,16 @@ local function BuildMainUI()
     -- Сначала применим введённые числа из полей, даже если игрок не нажал Enter
     local mp = tonumber(refs.minProfitInput:GetText())
     if mp and mp >= 0 then state.db.minProfitSilver = mp end
+    if refs.minMarginPctInput then
+      local mpct = tonumber(refs.minMarginPctInput:GetText())
+      if mpct and mpct >= 0 then state.db.minProfitPct = math.min(95, math.floor(mpct + 0.5)) end
+    end
     local mb = tonumber(refs.maxBudgetInput:GetText())
     if mb and mb >= 0 then state.db.maxBudgetGold = mb end
     local mq = tonumber(refs.maxQtyInput:GetText())
     if mq and mq >= 0 then state.db.maxBuyQty = mq end
     H.UpdatePresetButtonsVisual()
+    if H.UpdateCalmCaption then H.UpdateCalmCaption() end
 
     if NS.Scanner.IsRunning() then
       NS.Scanner.Stop()
@@ -5731,12 +6751,17 @@ local function BuildMainUI()
   refs.digestCard2 = CreateDigestCard(statsTopBar, 336, 314, 0.14, 0.45, 0.62)
   refs.digestCard3 = CreateDigestCard(statsTopBar, 660, 314, 0.50, 0.30, 0.58)
 
-  -- Статус-строка
+  -- Статус-строка (слева) + подсказка «Спокойного режима» (справа на вкладке «Скупка»)
+  refs.calmCaption = mainFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  refs.calmCaption:SetPoint("TOPRIGHT", mainFrame, "TOPRIGHT", -14, -126)
+  refs.calmCaption:SetJustifyH("RIGHT")
+  H.UpdateCalmCaption()
+
   refs.statusText = mainFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   refs.statusText:SetPoint("TOPLEFT", mainFrame, "TOPLEFT", 14, -126)
-  refs.statusText:SetPoint("TOPRIGHT", mainFrame, "TOPRIGHT", -14, -126)
+  refs.statusText:SetPoint("TOPRIGHT", mainFrame, "TOPRIGHT", -340, -126)
   refs.statusText:SetJustifyH("LEFT")
-  H.SetStatus("Готов к сканированию. Выбери категории и жми «Сканировать».")
+  H.SetStatus("Готов к широкому скану. Жми «Сканировать» или «Спокойный режим» в шапке!")
 
   -- === Правая панель (фиксированная ширина 342px справа, тянется по высоте вместе с окном) ===
   local rightPanel = CreateFrame("Frame", nil, mainFrame, "BackdropTemplate")
@@ -5807,6 +6832,15 @@ local function BuildMainUI()
         local it = idToItemCache and idToItemCache[iid]
         return it and it.ref or nil
       end,
+      openInBuyTab = function(iid)
+        if SwitchPage then SwitchPage("gaps") end
+        if iid then
+          state.selectedItemID = iid
+          UI.RefreshDealList()
+          UI.RefreshRightPanel()
+          if state.isAHOpen then H.RefreshSelectedSingle() end
+        end
+      end,
     })
   end
 
@@ -5823,6 +6857,9 @@ local function BuildMainUI()
   if NS.Trends and NS.Trends.Build then
     NS.Trends.Build(trendsPanel, {
       isAHOpen = function() return state.isAHOpen end,
+      openDemandTab = function()
+        if SwitchPage then SwitchPage("demand") end
+      end,
       saveScannedLevels = function(iid, name, levels)
         H.EnsureCatalogMaps()
         local catItem = (idToItemCache and idToItemCache[iid]) or { id = iid, name = name or ("Item #" .. tostring(iid)), cat = "trends" }
@@ -5882,7 +6919,7 @@ local function BuildMainUI()
   refs.activeSummaryBar:SetPoint("TOPLEFT", activeTopBar, "TOPLEFT", 14, -30)
   refs.activeSummaryBar:SetText("|cff94a3b8Нажми «Обновить список», затем «Проверить перебития» — покажу хвосты и советы!|r")
 
-  local btnQueryOwned = H.CreateFlatButton(activeTopBar, 144, 26, "Обновить список", 0.14, 0.22, 0.30)
+  local btnQueryOwned = H.CreateFlatButton(activeTopBar, 92, 26, "Обновить", 0.14, 0.22, 0.30)
   btnQueryOwned:SetPoint("TOPLEFT", activeTopBar, "TOPLEFT", 14, -54)
   btnQueryOwned:SetScript("OnClick", function()
     if not state.isAHOpen then
@@ -5893,12 +6930,12 @@ local function BuildMainUI()
     H.SetStatus("Запрашиваю полный список твоих активных и проданных лотов у сервера...", 0.3, 0.85, 1.0)
   end)
 
-  refs.checkUndercutBtn = H.CreateFlatButton(activeTopBar, 174, 26, "Проверить перебития", 0.44, 0.24, 0.14)
-  refs.checkUndercutBtn:SetPoint("LEFT", btnQueryOwned, "RIGHT", 10, 0)
+  refs.checkUndercutBtn = H.CreateFlatButton(activeTopBar, 102, 26, "Проверить", 0.44, 0.24, 0.14)
+  refs.checkUndercutBtn:SetPoint("LEFT", btnQueryOwned, "RIGHT", 6, 0)
   refs.checkUndercutBtn:SetScript("OnClick", function()
     if NS.Scanner.IsRunning() then
       NS.Scanner.Stop()
-      refs.checkUndercutBtn:SetText("Проверить перебития")
+      refs.checkUndercutBtn:SetText("Проверить")
       refs.checkUndercutBtn:SetBackdropColor(0.44, 0.24, 0.14, 1.0)
       return
     end
@@ -5932,12 +6969,55 @@ local function BuildMainUI()
         H.SetStatus(string.format("Проверка перебитий %d / %d: %s", idx, total, item.name), 1.0, 0.75, 0.35)
       end,
       function()
-        refs.checkUndercutBtn:SetText("Проверить перебития")
+        refs.checkUndercutBtn:SetText("Проверить")
         refs.checkUndercutBtn:SetBackdropColor(0.44, 0.24, 0.14, 1.0)
-        H.SetStatus("Перебития проверены! Наведи на строку — увидишь расчёт хвоста vs перестановки.", 0.2, 0.95, 0.55)
+        H.SetStatus("Перебития проверены! Можно массово снимать кнопками справа или смотреть советы.", 0.2, 0.95, 0.55)
+        if H.UpdateActiveBatchCancelButtons then H.UpdateActiveBatchCancelButtons() end
       end
     )
   end)
+
+  local function MakeBatchCancelBtn(parent, anchor, w, label, kind, title, titleR, titleG, titleB, extraLine)
+    local b = H.CreateFlatButton(parent, w, 26, label, 0.16, 0.18, 0.22)
+    b:SetPoint("LEFT", anchor, "RIGHT", 6, 0)
+    b:Disable()
+    b:SetScript("OnClick", function()
+      H.CancelNextInActiveQueue(kind)
+    end)
+    b:SetScript("OnEnter", function(self)
+      if self:IsEnabled() then self:SetBackdropBorderColor(titleR, titleG, titleB, 1.0) end
+      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      GameTooltip:AddLine(title .. " (1 клик = 1 лот)", titleR, titleG, titleB)
+      if extraLine then
+        GameTooltip:AddLine(extraLine, 0.35, 0.95, 0.65, true)
+      end
+      GameTooltip:AddLine("Зелёные «Жди продажу» (FIRST) и красные «ЖДИ» (HOLD) НЕ трогает!" , 0.35, 0.95, 0.55)
+      local qs = H.BuildActiveCancelQueues()
+      local q = qs[kind] or {}
+      if #q == 0 then
+        GameTooltip:AddLine("Лотов в этой группе нет (нажми «Проверить»).", 0.85, 0.85, 0.9)
+      else
+        GameTooltip:AddLine("В очереди на снятие:", 0.85, 0.9, 1.0)
+        for i = 1, math.min(5, #q) do
+          GameTooltip:AddLine(string.format("  %d. %s (%s)", i, q[i].name, NS.FormatMoneyPlain(q[i].price)), 0.92, 0.92, 0.92)
+        end
+        if #q > 5 then
+          GameTooltip:AddLine(string.format("  ...и ещё %d шт.", #q - 5), 0.7, 0.78, 0.88)
+        end
+      end
+      GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function(self)
+      self:SetBackdropBorderColor(0.28, 0.35, 0.44, 1.0)
+      GameTooltip:Hide()
+    end)
+    return b
+  end
+
+  refs.cancelRepostBtn   = MakeBatchCancelBtn(activeTopBar, refs.checkUndercutBtn, 186, "Переставить выгодные (0)", "repost", "Переставить только выгодные (REPOST)",        0.25, 0.95, 0.65, "Снимает только лоты с советом ПЕРЕСТАВИТЬ. После последнего сам откроет «Продажу» и запустит «Скан: Купленное»!")
+  refs.cancelTailBtn     = MakeBatchCancelBtn(activeTopBar, refs.cancelRepostBtn,  132, "Купи хвост (0)",           "tail",   "Снять только голубые «КУПИ ХВОСТ»",           0.0,  0.90, 1.0)
+  refs.cancelHoldBtn     = MakeBatchCancelBtn(activeTopBar, refs.cancelTailBtn,    142, "ЖДИ в минус (0)",          "hold",   "Снять только красные «ЖДИ (в минус)»",        1.0,  0.45, 0.45)
+  refs.cancelUndercutBtn = MakeBatchCancelBtn(activeTopBar, refs.cancelHoldBtn,    156, "Снять «Перебили» (0)",     "all",    "Снять ВСЕ перебитые (Переставить+Хвост+ЖДИ)", 0.95, 0.55, 0.90)
 
   -- === Верхняя панель вкладки «Снайпер» (накопительный список купленных и избранных лотов) ===
   local sniperTopBar = CreateFrame("Frame", nil, mainFrame)
@@ -5949,11 +7029,11 @@ local function BuildMainUI()
 
   refs.sniperHdrText = sniperTopBar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
   refs.sniperHdrText:SetPoint("TOPLEFT", sniperTopBar, "TOPLEFT", 14, -10)
-  refs.sniperHdrText:SetText("|cffffd100Снайпер (0)|r  |cff94a3b8— накопительный список (ПКМ по строке = убрать)|r")
+  refs.sniperHdrText:SetText("|cffffd100Скальпинг (0)|r  |cff94a3b8— дырок сейчас: 0 • ПКМ = убрать|r")
 
-  -- Правый ряд сверху: кнопки управления списком (+ Из сумки / Импорт-Экспорт / Очистить)
+  -- Правый ряд сверху: кнопки управления списком (ТОП-20 База / + Из скана / + Из сумки / Импорт / Очистить)
   local clearConfirmAt = 0
-  local btnSniperClear = H.CreateFlatButton(sniperTopBar, 78, 22, "Очистить", 0.42, 0.14, 0.14)
+  local btnSniperClear = H.CreateFlatButton(sniperTopBar, 72, 22, "Очистить", 0.42, 0.14, 0.14)
   btnSniperClear:SetPoint("TOPRIGHT", sniperTopBar, "TOPRIGHT", -12, -8)
   btnSniperClear:SetScript("OnClick", function(self)
     local nowT = (GetTime and GetTime()) or time()
@@ -5964,12 +7044,12 @@ local function BuildMainUI()
       if NS.Sniper then NS.Sniper.Clear(state.db) end
       UpdateSniperBtnVisual()
       H.RebuildDealsAndRefresh()
-      H.SetStatus("Список «Снайпера» полностью очищен.", 1.0, 0.78, 0.35)
+      H.SetStatus("Список «Скальпинга» полностью очищен.", 1.0, 0.78, 0.35)
     else
       clearConfirmAt = nowT
       self:SetText("Точно?")
       self:SetBackdropColor(0.75, 0.16, 0.16, 1.0)
-      H.SetStatus("Нажми «Точно?» ещё раз в течение 4 сек, чтобы очистить весь список Снайпера.", 1.0, 0.55, 0.35)
+      H.SetStatus("Нажми «Точно?» ещё раз в течение 4 сек, чтобы очистить весь список Скальпинга.", 1.0, 0.55, 0.35)
       if C_Timer and C_Timer.After then
         C_Timer.After(4.1, function()
           if clearConfirmAt > 0 and (((GetTime and GetTime()) or time()) - clearConfirmAt) >= 4.0 then
@@ -5982,8 +7062,8 @@ local function BuildMainUI()
     end
   end)
 
-  local btnSniperIO = H.CreateFlatButton(sniperTopBar, 118, 22, "Импорт / Экспорт", 0.24, 0.18, 0.42)
-  btnSniperIO:SetPoint("RIGHT", btnSniperClear, "LEFT", -6, 0)
+  local btnSniperIO = H.CreateFlatButton(sniperTopBar, 88, 22, "Импорт/Эксп", 0.24, 0.18, 0.42)
+  btnSniperIO:SetPoint("RIGHT", btnSniperClear, "LEFT", -5, 0)
   btnSniperIO:SetScript("OnClick", function()
     if NS.Sniper and NS.Sniper.OpenImportExportModal then
       NS.Sniper.OpenImportExportModal(state.db, function()
@@ -5993,8 +7073,8 @@ local function BuildMainUI()
     end
   end)
 
-  local btnSniperBag = H.CreateFlatButton(sniperTopBar, 92, 22, "+ Из сумки", 0.08, 0.38, 0.48)
-  btnSniperBag:SetPoint("RIGHT", btnSniperIO, "LEFT", -6, 0)
+  local btnSniperBag = H.CreateFlatButton(sniperTopBar, 82, 22, "+ Из сумки", 0.08, 0.38, 0.48)
+  btnSniperBag:SetPoint("RIGHT", btnSniperIO, "LEFT", -5, 0)
   btnSniperBag:SetScript("OnClick", function()
     if NS.Sniper and NS.Sniper.OpenBagPickerModal then
       NS.Sniper.OpenBagPickerModal(state.db, function()
@@ -6004,7 +7084,67 @@ local function BuildMainUI()
     end
   end)
 
-  -- Нижний ряд sniperTopBar: Скан списка | Авто (15с) | сек | Авто из покупок | + Добавить по имени / Shift+клик
+  local btnSniperFromScan = H.CreateFlatButton(sniperTopBar, 82, 22, "+ Из скана", 0.08, 0.44, 0.34)
+  btnSniperFromScan:SetPoint("RIGHT", btnSniperBag, "LEFT", -5, 0)
+  btnSniperFromScan:SetScript("OnClick", function()
+    local scanDeals = {}
+    local cfg = H.GetCurrentConfig()
+    for iid, entry in pairs(state.scannedData or {}) do
+      if entry and entry.item and entry.levels then
+        local d = NS.Analyzer.AnalyzeOrderBook(entry.levels, H.BuildItemAnalyzeConfig(entry.item, cfg, false))
+        if d then
+          local avgBuy = (d.buyQty and d.buyQty > 0) and math.floor((d.totalCost or 0) / d.buyQty + 0.5) or (d.firstPrice or 0)
+          local _, _, _, isHigh, isLow = H.EvalHighsRisk(iid, entry.item, avgBuy)
+          d.item = entry.item
+          d.isHigh = isHigh
+          d.isLow = isLow
+          table.insert(scanDeals, d)
+        end
+      end
+    end
+    if #scanDeals == 0 then
+      H.SetStatus("Сначала сделай скан во вкладке «Скупка» — и я заберу лучшие безопасные лоты сюда!", 1.0, 0.78, 0.30)
+      return
+    end
+    local wMax = (state.db and tonumber(state.db.watchlistMax)) or 25
+    local added, tot = NS.Sniper.MergeFromScan(state.db, scanDeals, wMax, 5)
+    UpdateSniperBtnVisual()
+    H.RebuildDealsAndRefresh()
+    H.SetStatus(string.format("Из последнего скана добавлено +%d лучших лотов из разных групп (всего в Скальпинге: %d)!", added, tot), 0.25, 0.95, 0.55)
+  end)
+
+  local btnGolden20 = H.CreateFlatButton(sniperTopBar, 102, 22, "Живой ТОП-25", 0.48, 0.32, 0.06)
+  btnGolden20:SetPoint("RIGHT", btnSniperFromScan, "LEFT", -5, 0)
+  btnGolden20:SetScript("OnClick", function()
+    local targetN = (state.db and tonumber(state.db.watchlistMax)) or 25
+    if NS.Sniper and NS.Sniper.BuildLiveTop25 then
+      local cnt = NS.Sniper.BuildLiveTop25(state.db, state.scannedData, H.IsFlatOneCopperItem, targetN)
+      UpdateSniperBtnVisual()
+      H.RebuildDealsAndRefresh()
+      H.SetStatus(string.format("Собран «Живой ТОП-%d» по твоим плюсам за 14д и свежему спросу сервера! Жми «Скан списка»!", cnt), 1.0, 0.85, 0.25)
+    elseif NS.Sniper and NS.Sniper.ApplyGoldenPreset then
+      local cnt = NS.Sniper.ApplyGoldenPreset(state.db)
+      UpdateSniperBtnVisual()
+      H.RebuildDealsAndRefresh()
+      H.SetStatus(string.format("Собран список из %d товаров! Жми «Скан списка»!", cnt), 1.0, 0.85, 0.25)
+    end
+  end)
+  btnGolden20:SetScript("OnEnter", function(self)
+    self:SetBackdropBorderColor(1.0, 0.85, 0.25, 1.0)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:AddLine("Пересобрать «Живой ТОП-25» под текущий рынок", 1.0, 0.85, 0.25)
+    GameTooltip:AddLine("Автоматически отбирает 25 лучших товаров прямо сейчас:", 0.9, 0.9, 0.9)
+    GameTooltip:AddLine("• Поднимает наверх твои реальные плюсы за последние 14 дней", 0.35, 0.95, 0.65)
+    GameTooltip:AddLine("• Учитывает живой спрос сервера, лёгкий залог (1c) и свежие дырки", 0.4, 0.85, 1.0)
+    GameTooltip:AddLine("• Автоматически отсекает минусовые, зависающие и дорогие медленные", 1.0, 0.65, 0.40)
+    GameTooltip:Show()
+  end)
+  btnGolden20:SetScript("OnLeave", function(self)
+    self:SetBackdropBorderColor(0.28, 0.35, 0.44, 1.0)
+    GameTooltip:Hide()
+  end)
+
+  -- Нижний ряд sniperTopBar: Скан списка | Авто (15с) | сек | Авто из скана | + Добавить по имени / Shift+клик
   refs.sniperScanAllBtn = H.CreateFlatButton(sniperTopBar, 112, 26, "Скан списка", 0.0, 0.48, 0.56)
   refs.sniperScanAllBtn:SetPoint("TOPLEFT", sniperTopBar, "TOPLEFT", 14, -50)
   refs.sniperScanAllBtn:SetScript("OnClick", function()
@@ -6017,7 +7157,7 @@ local function BuildMainUI()
     H.StartSniperBatchScan()
   end)
 
-  refs.sniperAutoBtn = H.CreateFlatButton(sniperTopBar, 96, 26, "Авто (15с)", 0.46, 0.30, 0.06)
+  refs.sniperAutoBtn = H.CreateFlatButton(sniperTopBar, 118, 26, "Авто", 0.46, 0.30, 0.06)
   refs.sniperAutoBtn:SetPoint("LEFT", refs.sniperScanAllBtn, "RIGHT", 8, 0)
   refs.sniperAutoBtn:SetScript("OnClick", function()
     if state.sniperRunning then
@@ -6027,31 +7167,50 @@ local function BuildMainUI()
     end
   end)
 
-  local sniperSec2 = H.CreateInputBox(sniperTopBar, 30, 24, tostring(state.db.sniperInterval or 15))
+  local sniperSec2 = H.CreateInputBox(sniperTopBar, 30, 24, tostring(state.db.scalpIntervalSec ~= nil and state.db.scalpIntervalSec or 0))
+  refs.sniperSec2 = sniperSec2
   sniperSec2:SetPoint("LEFT", refs.sniperAutoBtn, "RIGHT", 4, 0)
   sniperSec2:SetScript("OnEnterPressed", function(self)
     self:ClearFocus()
     local v = tonumber(self:GetText())
     if v then
-      state.db.sniperInterval = math.max(5, math.min(60, math.floor(v)))
-      self:SetText(tostring(state.db.sniperInterval))
-      if refs.sniperSecInput then refs.sniperSecInput:SetText(tostring(state.db.sniperInterval)) end
+      local cl = math.max(0, math.min(5, math.floor(v)))
+      state.db.scalpIntervalSec = cl
+      state.db.sniperInterval = cl
+      self:SetText(tostring(cl))
+      if refs.sniperSecInput then refs.sniperSecInput:SetText(tostring(cl)) end
       UpdateSniperBtnVisual()
     end
   end)
-
-  local autoAddCb = CreateFrame("CheckButton", nil, sniperTopBar, "UICheckButtonTemplate")
-  refs.autoAddBoughtCb = autoAddCb
-  autoAddCb:SetSize(22, 22)
-  autoAddCb:SetPoint("LEFT", sniperSec2, "RIGHT", 12, 0)
-  autoAddCb:SetChecked(state.db.autoAddBoughtToSniper ~= false)
-  local autoAddLbl = autoAddCb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  autoAddLbl:SetPoint("LEFT", autoAddCb, "RIGHT", 2, 0)
-  autoAddLbl:SetText("Авто из покупок")
-  autoAddCb:SetScript("OnClick", function(self)
-    state.db.autoAddBoughtToSniper = self:GetChecked() and true or false
-    H.SetStatus(state.db.autoAddBoughtToSniper and "Купленные товары будут сами добавляться в «Снайпер»!" or "Автодобавление купленных товаров в «Снайпер» выключено.", 0.3, 0.85, 1.0)
+  sniperSec2:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Минимальная пауза между товарами (0–5с)", 1.0, 0.85, 0.25)
+    GameTooltip:AddLine("0 = максимальная скорость (полный круг по 24 товарам за ~12–25с).", 0.9, 0.9, 0.9)
+    GameTooltip:AddLine("Троттлинг WoW соблюдается автоматически!", 0.35, 0.95, 0.60)
+    GameTooltip:Show()
   end)
+  sniperSec2:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+  local autoFeedCb = CreateFrame("CheckButton", nil, sniperTopBar, "UICheckButtonTemplate")
+  refs.autoFeedScalpCb = autoFeedCb
+  autoFeedCb:SetSize(22, 22)
+  autoFeedCb:SetPoint("LEFT", sniperSec2, "RIGHT", 10, 0)
+  autoFeedCb:SetChecked(state.db.autoFeedScalpFromScan ~= false)
+  local autoFeedLbl = autoFeedCb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  autoFeedLbl:SetPoint("LEFT", autoFeedCb, "RIGHT", 2, 0)
+  autoFeedLbl:SetText("|cff34d399Авто из скана|r")
+  autoFeedCb:SetScript("OnClick", function(self)
+    state.db.autoFeedScalpFromScan = self:GetChecked() and true or false
+    H.SetStatus(state.db.autoFeedScalpFromScan and "После полного скана в «Скупке» лучшие безопасные сделки сами попадут в «Скальпинг»!" or "Авто-пополнение из полного скана выключено.", 0.3, 0.85, 1.0)
+  end)
+  autoFeedCb:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Авто-пополнение «Скальпинга» из полного скана", 0.25, 0.95, 0.55)
+    GameTooltip:AddLine("После завершения скана в «Скупке» автоматически подбирает сюда", 0.9, 0.9, 0.9)
+    GameTooltip:AddLine("лучшие безопасные товары из разных групп (лимит 25 шт, не более 5 из 1 группы).", 0.8, 0.9, 1.0)
+    GameTooltip:Show()
+  end)
+  autoFeedCb:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   local btnSniperAdd = H.CreateFlatButton(sniperTopBar, 76, 24, "+ Добавить", 0.08, 0.44, 0.30)
   btnSniperAdd:SetPoint("TOPRIGHT", sniperTopBar, "TOPRIGHT", -12, -51)
@@ -6088,18 +7247,17 @@ local function BuildMainUI()
   btnSniperAdd:SetScript("OnClick", DoAddToSniperFromInput)
   refs.sniperAddInput:SetScript("OnEnterPressed", DoAddToSniperFromInput)
 
-  -- === БОКОВЫЕ ЗАКЛАДКИ СПРАВА ОТ ОКНА (Скупка / Снайпер / Продажа / Мои лоты / Спрос / Итоги / Профессии / Ящики) ===
+  -- Чистый порядок боковых закладок справа: Скупка, Скальп, Продажа, Мои лоты, Итоги | Справочник: Тренды, Ящики, Профессии
+  -- (Калькулятор, 3 в ряд, Распыл и Таблица спроса полностью убраны из интерфейса!)
   local tabDefs = {
-    { key = "gaps",   label = "Скупка",    r = 0.00, g = 0.44, b = 0.54, subtitle = "Скупка" },
-    { key = "sniper", label = "Снайпер",   r = 0.52, g = 0.34, b = 0.06, subtitle = "Снайпер" },
-    { key = "bag",    label = "Продажа",   r = 0.08, g = 0.34, b = 0.56, subtitle = "Продажа" },
-    { key = "active", label = "Мои лоты",  r = 0.46, g = 0.24, b = 0.14, subtitle = "Мои лоты" },
-    { key = "demand", label = "Спрос",     r = 0.08, g = 0.38, b = 0.28, subtitle = "Спрос" },
-    { key = "stats",  label = "Итоги",     r = 0.36, g = 0.22, b = 0.50, subtitle = "Итоги" },
-    { key = "profs",  label = "Профессии", r = 0.46, g = 0.32, b = 0.10, subtitle = "Профессии" },
-    { key = "crates", label = "Ящики",     r = 0.08, g = 0.42, b = 0.36, subtitle = "Справочник ящиков" },
-    { key = "trends", label = "Тренды",    r = 0.06, g = 0.34, b = 0.50, subtitle = "Тренды и календарь" },
-    { key = "de",     label = "Распыл",    r = 0.42, g = 0.16, b = 0.56, subtitle = "Распыл зелёнки и синьки" },
+    { key = "gaps",   label = "Скупка",    r = 0.00, g = 0.44, b = 0.54, subtitle = "Скупка",                   side = true },
+    { key = "sniper", label = "Скальп",    r = 0.52, g = 0.34, b = 0.06, subtitle = "Скальпинг (Проверенные)",  side = true },
+    { key = "bag",    label = "Продажа",   r = 0.08, g = 0.34, b = 0.56, subtitle = "Продажа",                  side = true },
+    { key = "active", label = "Мои лоты",  r = 0.46, g = 0.24, b = 0.14, subtitle = "Мои лоты",                 side = true },
+    { key = "stats",  label = "Итоги",     r = 0.36, g = 0.22, b = 0.50, subtitle = "Итоги",                    side = true },
+    { key = "trends", label = "Тренды",    r = 0.06, g = 0.34, b = 0.50, subtitle = "Тренды и лучшие часы",     side = true, refGroup = true },
+    { key = "crates", label = "Ящики",     r = 0.08, g = 0.42, b = 0.36, subtitle = "Справочник ящиков",        side = true, refGroup = true },
+    { key = "profs",  label = "Профессии", r = 0.46, g = 0.32, b = 0.10, subtitle = "Профессии (1–300)",        side = true, refGroup = true },
   }
 
   local function UpdateSideTabsVisual()
@@ -6108,7 +7266,7 @@ local function BuildMainUI()
       if tb then
         local txt = td.label
         if td.key == "sniper" then
-          txt = string.format("Снайпер (%d)", CountWatchlist())
+          txt = string.format("Скальп (%d)", CountWatchlist())
         end
         if state.viewMode == td.key then
           tb:SetWidth(96)
@@ -6125,7 +7283,7 @@ local function BuildMainUI()
     end
   end
 
-  SwitchPage = function(mode)
+  SwitchPage = function(mode, skipAutoBagScan)
     state.viewMode = mode
     if refs.searchDropdown then refs.searchDropdown:Hide() end
     local sub = "Скупка"
@@ -6145,6 +7303,14 @@ local function BuildMainUI()
     end
     if refs.buyFilterBar then
       if mode == "gaps" then refs.buyFilterBar:Show() else refs.buyFilterBar:Hide() end
+    end
+    if refs.calmCaption then
+      if mode == "gaps" then refs.calmCaption:Show() else refs.calmCaption:Hide() end
+    end
+    if refs.statusText then
+      refs.statusText:ClearAllPoints()
+      refs.statusText:SetPoint("TOPLEFT", mainFrame, "TOPLEFT", 14, -126)
+      refs.statusText:SetPoint("TOPRIGHT", mainFrame, "TOPRIGHT", (mode == "gaps") and -340 or -14, -126)
     end
     if refs.sniperTopBar then
       if mode == "sniper" then refs.sniperTopBar:Show() else refs.sniperTopBar:Hide() end
@@ -6201,15 +7367,15 @@ local function BuildMainUI()
     if mode == "gaps" then
       state.sortKey = "smart"
       state.sortDesc = true
-      H.SetStatus("Вкладка «Скупка»: выбирай категории, жми «Сканировать» и выкупай дырки стакана.", 0.3, 0.85, 1.0)
+      H.SetStatus("Вкладка «Скупка» — основной широкий скан! Жми «Сканировать» (или «Спокойный режим» в шапке).", 0.3, 0.85, 1.0)
       H.RebuildDealsAndRefresh()
     elseif mode == "sniper" then
-      H.SetStatus("Вкладка «Снайпер»: жми «Скан списка» чтобы за 5 сек проверить все твои любимые товары!", 1.0, 0.85, 0.25)
+      H.SetStatus("Вкладка «Скальпинг»: жми «Скан списка» или «Авто» — быстрый круговой мониторинг (~12–25с на круг)!", 1.0, 0.85, 0.25)
       H.RebuildDealsAndRefresh()
     elseif mode == "bag" then
       state.sortKey = "profit"
       state.sortDesc = true
-      if next(state.bagScannedData) == nil and state.isAHOpen and not NS.Scanner.IsRunning() then
+      if (not skipAutoBagScan) and next(state.bagScannedData) == nil and state.isAHOpen and not NS.Scanner.IsRunning() then
         H.StartBagScan(true)
       else
         H.SetStatus("Вкладка «Продажа»: жми «Сканировать рюкзак», затем «Выставить все» (лоты помечены [ФЛИП] / [ФАРМ]).", 0.3, 0.85, 1.0)
@@ -6228,6 +7394,9 @@ local function BuildMainUI()
       H.RebuildDealsAndRefresh()
     elseif mode == "stats" then
       state.selectedStatRow = nil
+      if state.isAHOpen and (#(state.ownedLots or {}) == 0) then
+        H.SafeQueryOwnedAuctions(0)
+      end
       H.SetStatus("Вкладка «Итоги»: флипы (заработано / потеряно) и проданный фарм отдельно.", 0.85, 0.72, 1.0)
       H.RebuildDealsAndRefresh()
     elseif mode == "profs" then
@@ -6249,23 +7418,37 @@ local function BuildMainUI()
     end
   end
 
-  for idx, td in ipairs(tabDefs) do
-    local tb = H.CreateFlatButton(mainFrame, 86, 34, td.label, 0.08, 0.11, 0.16)
-    tb:SetPoint("TOPLEFT", mainFrame, "TOPRIGHT", -1, -44 - (idx - 1) * 38)
-    tb:SetFrameLevel(mainFrame:GetFrameLevel() + 3)
-    tb:SetScript("OnClick", function()
-      SwitchPage(td.key)
-    end)
-    tb:SetScript("OnEnter", function(self)
-      self:SetBackdropBorderColor(0.0, 0.92, 1.0, 1.0)
-      if state.viewMode ~= td.key then
-        self:SetBackdropColor(td.r * 0.65, td.g * 0.65, td.b * 0.65, 1.0)
+  local sideY = -44
+  local refDivAdded = false
+  for _, td in ipairs(tabDefs) do
+    if td.side then
+      if td.refGroup and not refDivAdded then
+        refDivAdded = true
+        sideY = sideY - 8
+        local divLbl = mainFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        divLbl:SetPoint("TOPLEFT", mainFrame, "TOPRIGHT", 6, sideY)
+        divLbl:SetText("|cff64748bСправочник|r")
+        sideY = sideY - 16
       end
-    end)
-    tb:SetScript("OnLeave", function()
-      UpdateSideTabsVisual()
-    end)
-    sideTabBtns[td.key] = tb
+      local tb = H.CreateFlatButton(mainFrame, 86, 34, td.label, 0.08, 0.11, 0.16)
+      tb:SetPoint("TOPLEFT", mainFrame, "TOPRIGHT", -1, sideY)
+      tb:SetFrameLevel(mainFrame:GetFrameLevel() + 3)
+      tb:SetScript("OnClick", function()
+        if refs.moreMenu then refs.moreMenu:Hide() end
+        SwitchPage(td.key)
+      end)
+      tb:SetScript("OnEnter", function(self)
+        self:SetBackdropBorderColor(0.0, 0.92, 1.0, 1.0)
+        if state.viewMode ~= td.key then
+          self:SetBackdropColor(td.r * 0.65, td.g * 0.65, td.b * 0.65, 1.0)
+        end
+      end)
+      tb:SetScript("OnLeave", function()
+        UpdateSideTabsVisual()
+      end)
+      sideTabBtns[td.key] = tb
+      sideY = sideY - 38
+    end
   end
   UpdateSideTabsVisual()
 
@@ -6537,9 +7720,10 @@ local function BuildMainUI()
   end
 
   local pDefs = {
-    { d = 1, text = "За 24 часа", x = 2, w = 102 },
-    { d = 7, text = "За 7 дней", x = 109, w = 102 },
-    { d = 0, text = "За всё время", x = 216, w = 108 },
+    { d = "today", text = "Сегодня", x = 2,   w = 78 },
+    { d = 1,       text = "24 часа", x = 84,  w = 76 },
+    { d = 7,       text = "7 дней",  x = 164, w = 74 },
+    { d = 0,       text = "Всё",     x = 242, w = 80 },
   }
   for _, pd in ipairs(pDefs) do
     local pb = H.CreateFlatButton(refs.statsPeriodBar, pd.w, 22, pd.text, 0.12, 0.15, 0.20)
@@ -6580,98 +7764,53 @@ local function BuildMainUI()
   refs.rightSummary:SetPoint("TOPRIGHT", -10, -186)
   refs.rightSummary:SetJustifyH("LEFT")
 
-  -- Блок ПОКУПКИ (с быстрыми кнопками вариантов выкупа — без ручного ввода!)
+  -- Простой и понятный блок ПОКУПКИ (1 поле Кол-во + 1 кнопка Купить, без лишних «этапных» кнопок!)
   local buyBox = CreateFrame("Frame", nil, rightPanel, "BackdropTemplate")
   refs.buyBox = buyBox
   buyBox:SetPoint("TOPLEFT", 8, -252)
   buyBox:SetPoint("TOPRIGHT", -8, -252)
-  buyBox:SetHeight(84)
+  buyBox:SetHeight(60)
   buyBox:SetBackdrop(BACKDROP_MAIN)
   buyBox:SetBackdropColor(0.05, 0.12, 0.10, 0.9)
   buyBox:SetBackdropBorderColor(0.15, 0.45, 0.35, 0.9)
 
   local buyHdr = buyBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
   buyHdr:SetPoint("TOPLEFT", 8, -6)
-  buyHdr:SetText("|cff34d399ПОКУПКА (выбери вариант или жми Купить)|r")
+  buyHdr:SetText("|cff34d399ПОКУПКА|r")
   refs.buyHdr = buyHdr
-
-  -- 3 быстрые кнопки вариантов выкупа по уровням стакана (напр. [2 шт: +5s] [6 шт: +14s] [12 шт: +23s*])
   refs.buyVariantBtns = {}
-  for vIdx = 1, 3 do
-    local vb = H.CreateFlatButton(buyBox, 98, 22, "", 0.08, 0.14, 0.16)
-    vb:SetPoint("TOPLEFT", buyBox, "TOPLEFT", 8 + (vIdx - 1) * 104, -24)
-    vb:Hide()
-    vb:SetScript("OnClick", function(self)
-      if not self.varData then return end
-      if self.varData.isTailOpt then
-        H.ApplySelectedBagTailOpt(self.varData)
-        return
-      end
-      local q = self.varData.qty
-      if refs.buyQtyInput then
-        refs.buyQtyInput:SetText(tostring(q))
-      end
-      H.HighlightSelectedBuyVariant(q)
-      H.UpdateSellDepositLine(self.itemID, q, self.varData.profit)
-    end)
-    vb:SetScript("OnEnter", function(self)
-      self:SetBackdropBorderColor(0.0, 0.95, 1.0, 1.0)
-      local vd = self.varData
-      if not vd then return end
-      if vd.isTailOpt then
-        H.ShowBagTailTooltip(self, vd, self.itemID)
-        return
-      end
-      local dl = self.dealRef
-      if not dl then return end
-      GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-      GameTooltip:ClearLines()
-      local lvlLabel = vd.isHalf and "Осторожный заход (половина)"
-        or (vd.levelIdx == 1 and "Уровень 1" or string.format("Уровни 1–%d", vd.levelIdx or 1))
-      local recTag = (vd.qty == dl.buyQty) and "  |cff34d399[РЕКОМ.]|r" or ""
-      GameTooltip:AddLine(string.format("%s — %d шт%s", lvlLabel, vd.qty, recTag), 0.0, 0.9, 1.0)
-      GameTooltip:AddLine(" ")
-      GameTooltip:AddDoubleLine("Затраты на выкуп:", NS.FormatMoneyPlain(vd.cost), 0.85, 0.85, 0.85, 1.0, 0.85, 0.25)
-      GameTooltip:AddDoubleLine(
-        string.format("Если продать по стене (%s):", NS.FormatMoneyPlain(dl.sellPrice)),
-        "+" .. NS.FormatMoneyPlain(vd.profit),
-        0.85, 0.85, 0.85, 0.2, 0.95, 0.55
-      )
-      if vd.nextSellPrice and vd.nextSellPrice < dl.sellPrice then
-        local sp = vd.stopHereProfit or 0
-        local spTxt = (sp >= 0) and ("+" .. NS.FormatMoneyPlain(sp)) or ("-" .. NS.FormatMoneyPlain(math.abs(sp)))
-        GameTooltip:AddDoubleLine(
-          string.format("Если продать сразу по след. уровню (%s):", NS.FormatMoneyPlain(vd.nextSellPrice)),
-          spTxt,
-          0.75, 0.82, 0.90,
-          sp >= 0 and 0.35 or 1.0, sp >= 0 and 0.85 or 0.4, sp >= 0 and 1.0 or 0.4
-        )
-      end
-      GameTooltip:AddLine(" ")
-      local dep2 = H.CalcDepositSafe(self.itemID, 1, vd.qty)
-      local dep8 = H.CalcDepositSafe(self.itemID, 2, vd.qty)
-      GameTooltip:AddDoubleLine(
-        "Риск депозита (отмена/истеч.):",
-        string.format("2ч: %s | 8ч: %s", NS.FormatMoneyPlain(dep2), NS.FormatMoneyPlain(dep8)),
-        0.75, 0.82, 0.90, 1.0, 0.82, 0.35
-      )
-      GameTooltip:AddLine("Клик — сразу подставит это количество для покупки.", 0.60, 0.78, 0.90)
-      GameTooltip:Show()
-    end)
-    vb:SetScript("OnLeave", function(self)
-      GameTooltip:Hide()
-      local curQ = refs.buyQtyInput and tonumber(refs.buyQtyInput:GetText()) or 0
-      H.HighlightSelectedBuyVariant(curQ)
-    end)
-    refs.buyVariantBtns[vIdx] = vb
-  end
+
+  -- ФИКС 1: Предупреждение над полем «Кол-во» при съедании уровней / низкой марже + кнопка возврата
+  refs.buyWarnText = buyBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  refs.buyWarnText:SetPoint("TOPLEFT", buyBox, "TOPLEFT", 8, -20)
+  refs.buyWarnText:SetPoint("TOPRIGHT", buyBox, "TOPRIGHT", -8, -20)
+  refs.buyWarnText:SetJustifyH("LEFT")
+  refs.buyWarnText:SetWordWrap(true)
+  refs.buyWarnText:Hide()
+
+  refs.buyRestoreSafeBtn = H.CreateFlatButton(buyBox, 214, 20, "Вернуть безопасное кол-во", 0.44, 0.30, 0.06)
+  refs.buyRestoreSafeBtn:SetPoint("TOPLEFT", buyBox, "TOPLEFT", 8, -48)
+  refs.buyRestoreSafeBtn:Hide()
+  refs.buyRestoreSafeBtn:SetScript("OnClick", function(self)
+    local sq = self._safeQty or 1
+    if refs.buyQtyInput then
+      refs.buyQtyInput:SetText(tostring(sq))
+      refs.buyQtyInput:ClearFocus()
+    end
+    H.UpdateManualBuyQtyWarning()
+    H.SetActionMsg(string.format("Возвращено безопасное количество: %d шт.", sq), 0.25, 0.95, 0.55)
+  end)
 
   local bqLbl = buyBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  bqLbl:SetPoint("TOPLEFT", 8, -54)
+  refs.buyQtyLbl = bqLbl
+  bqLbl:SetPoint("TOPLEFT", 8, -32)
   bqLbl:SetText("Кол-во:")
 
   refs.buyQtyInput = H.CreateInputBox(buyBox, 44, 24, "0")
   refs.buyQtyInput:SetPoint("LEFT", bqLbl, "RIGHT", 4, 0)
+  refs.buyQtyInput:SetScript("OnTextChanged", function()
+    H.UpdateManualBuyQtyWarning()
+  end)
 
   refs.startBuyBtn = H.CreateFlatButton(buyBox, 168, 26, "1. Купить", 0.08, 0.45, 0.30)
   refs.startBuyBtn:SetPoint("LEFT", refs.buyQtyInput, "RIGHT", 8, 0)
@@ -6695,23 +7834,54 @@ local function BuildMainUI()
       H.SetActionMsg("Введи количество больше 0!", 1.0, 0.4, 0.4)
       return
     end
-    H.CancelPendingPurchase(true)
-    -- Если идёт батч-скан, мягко ставим его на паузу (НЕ сбрасывая прогресс!), чтобы не мешал покупке
-    if NS.Scanner.IsRunning() and not NS.Scanner.IsPaused() then
-      state.autoPausedForBuy = true
-      NS.Scanner.Pause()
-      if refs.pauseBtn then refs.pauseBtn:SetText("Дальше") end
-      local idx, tot = NS.Scanner.GetProgress()
-      H.SetStatus(string.format("Пауза на время покупки (%d / %d) — продолжу сам после выкупа!", idx, tot), 1.0, 0.85, 0.3)
+
+    -- ФИКС 1: Проверяем реальную среднюю цену и маржу по живым уровням стакана перед StartCommoditiesPurchase
+    -- (кнопку НЕ блокируем — только показываем жёлтое предупреждение и кнопку возврата, игрок решает сам!)
+    H.UpdateManualBuyQtyWarning()
+
+    -- Оценим стоимость сделки для проверок дисциплины G2/G3/G4/G5/G7
+    H.EnsureCatalogMaps()
+    local itemMeta = idToItemCache and idToItemCache[itemID]
+    local sc = state.scannedData[itemID] or state.bagScannedData[itemID]
+    local lvls = sc and sc.levels or {}
+    local estCost = 0
+    local remQ = qty
+    for _, lv in ipairs(lvls) do
+      if remQ <= 0 then break end
+      local tk = math.min(remQ, lv.qty or 0)
+      estCost = estCost + tk * (lv.price or 0)
+      remQ = remQ - tk
     end
-    state.pendingPurchase = { itemID = itemID, qty = qty }
-    H.SetActionMsg(string.format("Запрашиваю цену у сервера на %d шт...", qty), 0.3, 0.85, 1.0)
-    local ok = pcall(C_AuctionHouse.StartCommoditiesPurchase, itemID, qty)
-    if not ok then
-      state.pendingPurchase = nil
-      H.SetActionMsg("Не удалось начать покупку (аукцион занят).", 1.0, 0.4, 0.4)
-      H.ResumeIfAutoPaused()
+    if remQ > 0 and lvls[#lvls] then
+      estCost = estCost + remQ * (lvls[#lvls].price or 0)
     end
+
+    local function ExecutePurchaseStart()
+      H.CancelPendingPurchase(true)
+      -- S1: Паузим батч-скан или Скальпинг на время покупки (с авторезюмом после!)
+      if state.sniperRunning and refs.stopSniperFn then
+        state.scalpPausedForBuy = true
+        refs.stopSniperFn(true)
+      end
+      if NS.Scanner.IsRunning() and not NS.Scanner.IsPaused() then
+        state.autoPausedForBuy = true
+        NS.Scanner.Pause()
+        if refs.pauseBtn then refs.pauseBtn:SetText("Дальше") end
+        local idx, tot = NS.Scanner.GetProgress()
+        H.SetStatus(string.format("Пауза на время покупки (%d / %d) — продолжу сам после выкупа!", idx, tot), 1.0, 0.85, 0.3)
+      end
+      state.pendingPurchase = { itemID = itemID, qty = qty }
+      H.SetActionMsg(string.format("Запрашиваю цену у сервера на %d шт...", qty), 0.3, 0.85, 1.0)
+      local ok = pcall(C_AuctionHouse.StartCommoditiesPurchase, itemID, qty)
+      if not ok then
+        state.pendingPurchase = nil
+        H.SetActionMsg("Не удалось начать покупку (аукцион занят).", 1.0, 0.4, 0.4)
+        H.ResumeIfAutoPaused()
+      end
+    end
+
+    -- Никаких блокировок и модалок: решения принимает игрок!
+    ExecutePurchaseStart()
   end)
 
   refs.confirmBuyBtn = H.CreateFlatButton(buyBox, 152, 26, "КУПИТЬ", 0.10, 0.60, 0.25)
@@ -6733,12 +7903,12 @@ local function BuildMainUI()
   refs.cancelBuyBtn:Hide()
   refs.cancelBuyBtn:SetScript("OnClick", function() H.CancelPendingPurchase(false) end)
 
-  -- Блок ПРОДАЖИ ИЗ СУМКИ
+  -- Блок ПРОДАЖИ ИЗ СУМКИ (привязан к низу buyBox — никогда не перекрывается!)
   local sellBox = CreateFrame("Frame", nil, rightPanel, "BackdropTemplate")
   refs.sellBox = sellBox
-  sellBox:SetPoint("TOPLEFT", 8, -340)
-  sellBox:SetPoint("TOPRIGHT", -8, -340)
-  sellBox:SetHeight(84)
+  sellBox:SetPoint("TOPLEFT", buyBox, "BOTTOMLEFT", 0, -6)
+  sellBox:SetPoint("TOPRIGHT", buyBox, "BOTTOMRIGHT", 0, -6)
+  sellBox:SetHeight(106)
   sellBox:SetBackdrop(BACKDROP_MAIN)
   sellBox:SetBackdropColor(0.06, 0.10, 0.16, 0.9)
   sellBox:SetBackdropBorderColor(0.18, 0.38, 0.58, 0.9)
@@ -6801,20 +7971,110 @@ local function BuildMainUI()
     H.UpdateDurationButtonsVisual()
   end)
 
+  -- Ряд 2: выбор точного количества пачки (10 | 20 | Все или ручной ввод — чтобы удобно разгружать крупные пачки!)
+  local sqLbl = sellBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  sqLbl:SetPoint("TOPLEFT", 8, -31)
+  sqLbl:SetText("Шт:")
+
+  refs.sellQtyInput = H.CreateInputBox(sellBox, 46, 20, "0")
+  refs.sellQtyInput:SetPoint("LEFT", sqLbl, "RIGHT", 4, 0)
+  refs.sellQtyInput:SetScript("OnTextChanged", function()
+    H.UpdateSellDepositLine()
+  end)
+  refs.sellQtyInput:SetScript("OnEnterPressed", function(self)
+    self:ClearFocus()
+    local q = H.GetSelectedSellQty()
+    if q > 0 then self:SetText(tostring(q)) end
+    H.UpdateSellDepositLine()
+  end)
+
+  refs.sellQty10Btn = H.CreateFlatButton(sellBox, 36, 20, "10", 0.12, 0.22, 0.32)
+  refs.sellQty10Btn:SetPoint("LEFT", refs.sellQtyInput, "RIGHT", 5, 0)
+  refs.sellQty10Btn:SetScript("OnClick", function()
+    local _, bagQ = H.GetSelectedSellQty()
+    local q = math.max(1, math.min(bagQ, 10))
+    refs.sellQtyInput:SetText(tostring(q))
+    H.UpdateSellDepositLine()
+  end)
+
+  refs.sellQty20Btn = H.CreateFlatButton(sellBox, 36, 20, "20", 0.08, 0.34, 0.36)
+  refs.sellQty20Btn:SetPoint("LEFT", refs.sellQty10Btn, "RIGHT", 4, 0)
+  refs.sellQty20Btn:SetScript("OnClick", function()
+    local _, bagQ = H.GetSelectedSellQty()
+    local q = math.max(1, math.min(bagQ, 20))
+    refs.sellQtyInput:SetText(tostring(q))
+    H.UpdateSellDepositLine()
+  end)
+
+  refs.sellQtyAllBtn = H.CreateFlatButton(sellBox, 42, 20, "Все", 0.16, 0.20, 0.28)
+  refs.sellQtyAllBtn:SetPoint("LEFT", refs.sellQty20Btn, "RIGHT", 4, 0)
+  refs.sellQtyAllBtn:SetScript("OnClick", function()
+    local _, bagQ = H.GetSelectedSellQty()
+    refs.sellQtyInput:SetText(tostring(bagQ))
+    H.UpdateSellDepositLine()
+  end)
+
+  -- Ряд 3: цена + кнопка "+5%" (в плюс) + кнопка выставления выбранного количества
   local spLbl = sellBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  spLbl:SetPoint("TOPLEFT", 8, -34)
+  spLbl:SetPoint("TOPLEFT", 8, -58)
   spLbl:SetText("Цена (s):")
 
-  refs.sellPriceInput = H.CreateInputBox(sellBox, 64, 24, "")
-  refs.sellPriceInput:SetPoint("LEFT", spLbl, "RIGHT", 6, 0)
+  refs.sellPriceInput = H.CreateInputBox(sellBox, 60, 24, "")
+  refs.sellPriceInput:SetPoint("LEFT", spLbl, "RIGHT", 5, 0)
+  refs.sellPriceInput:SetScript("OnTextChanged", function(self)
+    local raw = (self:GetText() or ""):gsub(",", "."):gsub("%s+", "")
+    local val = tonumber(raw)
+    local _, bagQ = H.GetSelectedSellQty()
+    if refs.sellPostBtn then
+      refs.sellPostBtn:SetEnabled((bagQ or 0) > 0 and val ~= nil and val > 0)
+    end
+    H.UpdateSellDepositLine()
+  end)
 
-  refs.sellPostBtn = H.CreateFlatButton(sellBox, 162, 26, "Выставить из сумки", 0.08, 0.38, 0.60)
-  refs.sellPostBtn:SetPoint("LEFT", refs.sellPriceInput, "RIGHT", 8, 0)
+  refs.sellProfitBtn = H.CreateFlatButton(sellBox, 42, 24, "+5%", 0.08, 0.44, 0.28)
+  refs.sellProfitBtn:SetPoint("LEFT", refs.sellPriceInput, "RIGHT", 4, 0)
+  refs.sellProfitBtn:SetScript("OnClick", function()
+    local iid = state.selectedItemID
+    if not iid then return end
+    local buyU = H.GetKnownBuyPrice(iid)
+    local targetCopper = 0
+    if buyU and buyU > 0 then
+      -- Цена, дающая +5% чистой прибыли ПОСЛЕ 5% комиссии аукциона
+      targetCopper = math.ceil((buyU * 1.05) / 0.95)
+    else
+      local sc = state.bagScannedData[iid] or state.scannedData[iid]
+      local minP = (sc and sc.levels and sc.levels[1] and sc.levels[1].price) or 0
+      if minP > 0 then
+        targetCopper = math.ceil(minP * 1.05)
+      end
+    end
+    if targetCopper > 0 then
+      refs.sellPriceInput:SetText(string.format("%.2f", targetCopper / 100))
+      H.SetActionMsg("Цена в плюс (+5% после 5% комиссии): " .. NS.FormatMoneyPlain(targetCopper), 0.25, 0.95, 0.55)
+      H.UpdateSellDepositLine()
+    else
+      H.SetActionMsg("Нет данных о закупе или рынке — введи цену вручную.", 1.0, 0.72, 0.30)
+    end
+  end)
+  refs.sellProfitBtn:SetScript("OnEnter", function(self)
+    self:SetBackdropBorderColor(0.25, 0.95, 0.55, 1.0)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Поставить цену в плюс (+5%)", 0.25, 0.95, 0.55)
+    GameTooltip:AddLine("Подставляет цену выше твоей закупки с учётом 5% комиссии аука.", 0.9, 0.9, 0.9)
+    GameTooltip:Show()
+  end)
+  refs.sellProfitBtn:SetScript("OnLeave", function(self)
+    self:SetBackdropBorderColor(0.28, 0.35, 0.44, 1.0)
+    GameTooltip:Hide()
+  end)
+
+  refs.sellPostBtn = H.CreateFlatButton(sellBox, 118, 26, "Выставить", 0.08, 0.38, 0.60)
+  refs.sellPostBtn:SetPoint("LEFT", refs.sellProfitBtn, "RIGHT", 5, 0)
 
   -- Всегда видимая строка риска депозита (без наведения мышкой, строго в 1 строку!)
   refs.sellDepositLine = sellBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  refs.sellDepositLine:SetPoint("TOPLEFT", sellBox, "TOPLEFT", 8, -64)
-  refs.sellDepositLine:SetPoint("TOPRIGHT", sellBox, "TOPRIGHT", -8, -64)
+  refs.sellDepositLine:SetPoint("TOPLEFT", sellBox, "TOPLEFT", 8, -88)
+  refs.sellDepositLine:SetPoint("TOPRIGHT", sellBox, "TOPRIGHT", -8, -88)
   refs.sellDepositLine:SetJustifyH("LEFT")
   refs.sellDepositLine:SetWordWrap(false)
   if refs.sellDepositLine.SetMaxLines then refs.sellDepositLine:SetMaxLines(1) end
@@ -6840,8 +8100,9 @@ local function BuildMainUI()
       return
     end
     refs.sellPriceInput:ClearFocus()
-    local qty = (GetItemCountSafe and GetItemCountSafe(itemID, false)) or 0
-    if qty <= 0 then
+    if refs.sellQtyInput then refs.sellQtyInput:ClearFocus() end
+    local qty, bagTotal = H.GetSelectedSellQty(itemID)
+    if bagTotal <= 0 or qty <= 0 then
       H.SetActionMsg("В сумках нет этого товара!", 1.0, 0.4, 0.4)
       return
     end
@@ -6887,11 +8148,11 @@ local function BuildMainUI()
     end
   end)
 
-  -- Блок УПРАВЛЕНИЯ ВЫБРАННЫМ ЛОТОМ (только для вкладки «Мои лоты»)
+  -- Блок УПРАВЛЕНИЯ ВЫБРАННЫМ ЛОТОМ (только для вкладки «Мои лоты», привязан к низу buyBox)
   local activeCancelBox = CreateFrame("Frame", nil, rightPanel, "BackdropTemplate")
   refs.activeCancelBox = activeCancelBox
-  activeCancelBox:SetPoint("TOPLEFT", 8, -340)
-  activeCancelBox:SetPoint("TOPRIGHT", -8, -340)
+  activeCancelBox:SetPoint("TOPLEFT", buyBox, "BOTTOMLEFT", 0, -6)
+  activeCancelBox:SetPoint("TOPRIGHT", buyBox, "BOTTOMRIGHT", 0, -6)
   activeCancelBox:SetHeight(84)
   activeCancelBox:SetBackdrop(BACKDROP_MAIN)
   activeCancelBox:SetBackdropColor(0.14, 0.10, 0.06, 0.92)
@@ -6908,6 +8169,19 @@ local function BuildMainUI()
 
   refs.cancelLotBtn = H.CreateFlatButton(activeCancelBox, 152, 26, "Снять лот (Отмена)", 0.55, 0.16, 0.16)
   refs.cancelLotBtn:SetPoint("TOPLEFT", 8, -28)
+  refs.cancelLotBtn:SetMotionScriptsWhileDisabled(true)
+  refs.cancelLotBtn:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    if self:IsEnabled() then
+      GameTooltip:AddLine("Снять активный лот с аукциона", 1.0, 0.72, 0.35)
+      if self._cancelHint then GameTooltip:AddLine(self._cancelHint, 0.85, 0.9, 0.95, true) end
+    else
+      GameTooltip:AddLine("Отмена сожжёт депозит — жди или выкупи хвост", 1.0, 0.42, 0.42)
+      if self._cancelHint then GameTooltip:AddLine(self._cancelHint, 0.9, 0.9, 0.9, true) end
+    end
+    GameTooltip:Show()
+  end)
+  refs.cancelLotBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
   refs.cancelLotBtn:SetScript("OnClick", function()
     local lot = state.selectedOwnedLot
     local aid = lot and ((lot.auctionIDs and lot.auctionIDs[1]) or lot.auctionID)
@@ -7135,6 +8409,8 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     end
     if state.viewMode == "active" then
       H.RebuildDealsAndRefresh()
+    elseif state.viewMode == "stats" then
+      H.RefreshDisciplineState()
     end
 
   elseif event == "CHAT_MSG_SYSTEM" then
@@ -7157,9 +8433,49 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     end
 
   elseif event == "AUCTION_CANCELED" then
+    local cancelledAid = arg1 or state.pendingCancelAid
+    local nm = state.pendingCancelName
+    state.pendingCancelAid = nil
+    state.pendingCancelName = nil
+    state.pendingCancelKind = nil
+    if cancelledAid then
+      state.confirmedCanceledIds = state.confirmedCanceledIds or {}
+      state.confirmedCanceledIds[cancelledAid] = time()
+      for i = #state.ownedLots, 1, -1 do
+        if state.ownedLots[i] and state.ownedLots[i].auctionID == cancelledAid then
+          table.remove(state.ownedLots, i)
+        end
+      end
+    end
     H.SetActionMsg("Лот снят! Вещи уже прилетели на почту.", 1.0, 0.82, 0.35)
-    C_Timer.After(0.30, function()
-      H.SafeQueryOwnedAuctions(0)
+    if nm then
+      H.SetStatus("Снято: " .. tostring(nm) .. " — можно кликать следующий!", 0.25, 0.95, 0.55)
+    end
+    if state.viewMode == "active" then
+      H.RebuildDealsAndRefresh()
+    elseif H.UpdateActiveBatchCancelButtons then
+      H.UpdateActiveBatchCancelButtons()
+    end
+    -- Если шло снятие «Переставить выгодные» и очередь REPOST опустела — автоматически открываем «Продажу» и запускаем «Скан: Купленное»!
+    if state.repostFlowActive then
+      local remRepost = #(H.BuildActiveCancelQueues().repost or {})
+      if remRepost == 0 then
+        state.repostFlowActive = false
+        if SwitchPage then
+          SwitchPage("bag", true)
+        end
+        if state.isAHOpen and H.StartBagScan then
+          H.StartBagScan(false)
+        end
+        H.SetStatus("Все выгодные (REPOST) сняты! Открыл «Продажу» и запустил «Скан: Купленное» (забери снятые с почты).", 0.25, 0.95, 0.55)
+      end
+    end
+    state.batchCancelRefreshSeq = (state.batchCancelRefreshSeq or 0) + 1
+    local rSeq = state.batchCancelRefreshSeq
+    C_Timer.After(0.75, function()
+      if state.batchCancelRefreshSeq == rSeq and state.isAHOpen then
+        H.SafeQueryOwnedAuctions(0)
+      end
     end)
 
   elseif event == "AUCTION_HOUSE_SHOW" then
@@ -7199,6 +8515,9 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     if NS.Professions and NS.Professions.HideModal then NS.Professions.HideModal() end
     if NS.Crates and NS.Crates.CancelPending then NS.Crates.CancelPending() end
     if NS.Disenchant and NS.Disenchant.OnAHClosed then NS.Disenchant.OnAHClosed() end
+    if NS.RiskGuard and NS.RiskGuard.HideModals then NS.RiskGuard.HideModals() end
+    if refs.moreMenu then refs.moreMenu:Hide() end
+    state.scalpPausedForBuy = false
     if NS.Sniper and NS.Sniper.HideModals then NS.Sniper.HideModals() end
     if refs.searchDropdown then refs.searchDropdown:Hide() end
     state.pendingPost = false
@@ -7287,12 +8606,15 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     local sniperNote = ""
     if pp and pp.itemID and pp.qty and pp.confirmedTotal then
       H.RecordPurchase(pp.itemID, pp.qty, pp.confirmedTotal)
-      if state.db and state.db.autoAddBoughtToSniper ~= false and NS.Sniper then
+      if pp.wasUnload and NS.RiskGuard and NS.RiskGuard.RecordUnloadBuy then
+        NS.RiskGuard.RecordUnloadBuy(state.db, pp.confirmedTotal)
+      end
+      if state.db and state.db.autoAddBoughtToSniper == true and NS.Sniper then
         H.EnsureCatalogMaps()
         local nm = (idToNameCache and idToNameCache[pp.itemID]) or nil
         NS.Sniper.Add(state.db, pp.itemID, nm, true)
         if refs.updateSniperVisualFn then refs.updateSniperVisualFn() end
-        sniperNote = string.format(" • Добавлено в «Снайпер» (%d)!", NS.Sniper.Count(state.db))
+        sniperNote = string.format(" • Добавлено в «Скальп» (%d)!", NS.Sniper.Count(state.db))
       end
     end
     state.pendingPurchase = nil
@@ -7301,10 +8623,15 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     if refs.startBuyBtn then refs.startBuyBtn:Show() end
     H.SetActionMsg(string.format("Куплено %d шт!%s Забери с почты и выставляй по стене.", boughtQty, sniperNote), 0.2, 0.95, 0.55)
     H.UpdateMoneyDisplay()
-    -- Обновляем купленный товар вне очереди и АВТОМАТИЧЕСКИ продолжаем батч-скан с того же места!
+    H.RefreshDisciplineState()
+    -- Обновляем купленный товар вне очереди и АВТОМАТИЧЕСКИ продолжаем скан / Скальпинг (S1)!
     C_Timer.After(0.35, function()
       H.RefreshSelectedSingle()
       H.ResumeIfAutoPaused()
+      if state.scalpPausedForBuy then
+        state.scalpPausedForBuy = false
+        if refs.startSniperFn and state.isAHOpen then refs.startSniperFn() end
+      end
     end)
 
   elseif event == "COMMODITY_PURCHASE_FAILED" then
@@ -7320,6 +8647,10 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     H.SetActionMsg("Покупка не прошла (цена изменилась или не хватило голды).", 1.0, 0.4, 0.4)
 
   elseif event == "AUCTION_HOUSE_AUCTION_CREATED" then
+    if type(arg1) == "number" and arg1 > 0 and state.db then
+      state.db.lotPostTimes = state.db.lotPostTimes or {}
+      state.db.lotPostTimes[arg1] = time()
+    end
     if state.pendingPost or state.pendingPostConfirm then
       local pi = state.pendingPostInfo or (state.pendingPostConfirm and state.pendingPostConfirm.info)
       state.pendingPost = false
@@ -7345,6 +8676,7 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
       end
       if refs.updatePostAllBtnFn then refs.updatePostAllBtnFn() end
       C_Timer.After(wasPostAll and 0.20 or 0.40, function()
+        H.RefreshDisciplineState()
         if state.viewMode == "bag" then
           H.RebuildDealsAndRefresh()
         else
@@ -7371,6 +8703,12 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     elseif state.pendingPurchase and arg2 then
       H.CancelPendingPurchase(true)
       H.SetActionMsg("Аукцион: " .. tostring(arg2), 1.0, 0.4, 0.4)
+    elseif state.pendingCancelAid and arg2 then
+      state.pendingCancelAid = nil
+      state.pendingCancelName = nil
+      state.pendingCancelKind = nil
+      H.SetStatus("Аукцион: " .. tostring(arg2), 1.0, 0.45, 0.45)
+      if H.UpdateActiveBatchCancelButtons then H.UpdateActiveBatchCancelButtons() end
     elseif NS.Professions and NS.Professions.IsBuyPending and NS.Professions.IsBuyPending() and arg2 then
       NS.Professions.OnPurchaseFailed("Аукцион: " .. tostring(arg2))
     elseif NS.Crates and NS.Crates.IsBuyPending and NS.Crates.IsBuyPending() and arg2 then
@@ -7433,6 +8771,7 @@ SlashCmdList["GAPSCANNER"] = function(msg)
         cb:SetChecked(state.db.categories[ck] and true or false)
       end
       H.UpdatePresetButtonsVisual()
+    if H.UpdateCalmCaption then H.UpdateCalmCaption() end
       H.RebuildDealsAndRefresh()
     end
     print("|cff00e5ff[GapScanner]|r Включён спокойный режим: Ящики+Чары+Задания, профит >= 5s, бюджет <= 3g, макс. 15 шт, Ходовые + Авто-лимит!")
