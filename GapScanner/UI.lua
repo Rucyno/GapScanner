@@ -2237,7 +2237,7 @@ function H.RebuildDealsAndRefresh()
         end
       end
     end
-  elseif state.viewMode == "profs" or state.viewMode == "crates" or state.viewMode == "trends" then
+  elseif state.viewMode == "profs" or state.viewMode == "crates" or state.viewMode == "alchemy" or state.viewMode == "trends" then
     return
   elseif state.viewMode == "bag" then
     -- Вкладка «Продажа»: единый список рюкзака с понятными метками [ФЛИП] / [ФАРМ] (без вендорского мусора и костров!)
@@ -5133,8 +5133,8 @@ function H.QuickInspectItem(itemID, itemName)
     or ("Предмет #" .. tostring(itemID))
   local targetItem = catItem or { id = itemID, name = nm, cat = "search", spd = 0, rate = 0, ref = 0 }
 
-  -- Если открыта вкладка без правой товарной панели (Профессии/Ящики/Тренды/Итоги/Мои лоты) — мягко переключаемся на Скупку
-  if state.viewMode == "profs" or state.viewMode == "crates" or state.viewMode == "trends" or state.viewMode == "stats" or state.viewMode == "active" then
+  -- Если открыта вкладка без правой товарной панели (Профессии/Ящики/Алхимия/Тренды/Итоги/Мои лоты) — мягко переключаемся на Скупку
+  if state.viewMode == "profs" or state.viewMode == "crates" or state.viewMode == "alchemy" or state.viewMode == "trends" or state.viewMode == "stats" or state.viewMode == "active" then
     if SwitchPage then SwitchPage("gaps") end
   end
 
@@ -5317,6 +5317,9 @@ local function BuildMainUI()
     end
     if NS.Crates and NS.Crates.CancelPending then
       NS.Crates.CancelPending()
+    end
+    if NS.Alchemy and NS.Alchemy.CancelPending then
+      NS.Alchemy.CancelPending()
     end
     if NS.Sniper and NS.Sniper.HideModals then
       NS.Sniper.HideModals()
@@ -6844,6 +6847,91 @@ local function BuildMainUI()
     })
   end
 
+  -- === Страница «Алхимия» (профит крафта + выученные рецепты + раскрывающиеся реагенты + выкуп) ===
+  local alchemyPanel = CreateFrame("Frame", nil, mainFrame, "BackdropTemplate")
+  refs.alchemyPanel = alchemyPanel
+  alchemyPanel:SetPoint("TOPLEFT", mainFrame, "TOPLEFT", 10, -44)
+  alchemyPanel:SetPoint("BOTTOMRIGHT", mainFrame, "BOTTOMRIGHT", -10, 10)
+  alchemyPanel:SetBackdrop(BACKDROP_MAIN)
+  alchemyPanel:SetBackdropColor(0.04, 0.06, 0.09, 0.96)
+  alchemyPanel:SetBackdropBorderColor(0.12, 0.40, 0.28, 1.0)
+  alchemyPanel:Hide()
+
+  if NS.Alchemy and NS.Alchemy.Build then
+    NS.Alchemy.Build(alchemyPanel, {
+      isAHOpen = function() return state.isAHOpen end,
+      getCachedLevels = function(iid)
+        local e = state.scannedData[iid] or state.bagScannedData[iid]
+        return e and e.levels or nil
+      end,
+      saveScannedLevels = function(iid, name, levels)
+        H.EnsureCatalogMaps()
+        local catItem = (idToItemCache and idToItemCache[iid]) or { id = iid, name = name or ("Item #" .. tostring(iid)), cat = "consumables" }
+        state.scannedData[iid] = { item = catItem, levels = levels }
+        H.RecordPriceHistory(iid, levels)
+      end,
+      getRefPrice = function(iid)
+        H.EnsureCatalogMaps()
+        local it = idToItemCache and idToItemCache[iid]
+        return it and it.ref or nil
+      end,
+      getItemName = function(iid)
+        H.EnsureCatalogMaps()
+        return idToNameCache and idToNameCache[iid] or nil
+      end,
+      getCatalogItem = function(iid)
+        H.EnsureCatalogMaps()
+        return idToItemCache and idToItemCache[iid] or nil
+      end,
+      calcDeposit = function(iid, dur, qty)
+        return H.CalcDepositSafe(iid, dur, qty)
+      end,
+      postCommodity = function(iid, qty, unitCopper, duration, name)
+        if not state.isAHOpen then
+          return false, "Сначала открой аукцион у аукциониста!"
+        end
+        local loc = H.FindBagItemLocation(iid)
+        if not loc then
+          return false, "Не найден предмет в сумках (возможно, слот заблокирован)."
+        end
+        local depEst = H.CalcDepositSafe(iid, duration, qty)
+        state.pendingPost = true
+        state.pendingPostInfo = {
+          itemID = iid,
+          qty = qty,
+          unitCopper = unitCopper,
+          dep = depEst,
+          duration = duration,
+          name = name or "",
+          fromAlchemy = true,
+        }
+        local ok, res = pcall(C_AuctionHouse.PostCommodity, loc, duration, qty, unitCopper)
+        if ok then
+          if res == true then
+            if AuctionHouseFrame and AuctionHouseFrame.CommoditiesSellFrame and AuctionHouseFrame.CommoditiesSellFrame.CachePendingPost then
+              pcall(AuctionHouseFrame.CommoditiesSellFrame.CachePendingPost, AuctionHouseFrame.CommoditiesSellFrame, loc, duration, qty, unitCopper)
+            end
+            return true, "Подтверди выставление во всплывающем окне WoW!"
+          end
+          return true, string.format("Выставляю %s x%d по %s...", name or "Лот", qty, NS.FormatMoneyPlain(unitCopper))
+        else
+          state.pendingPost = false
+          state.pendingPostInfo = nil
+          return false, "Ошибка выставления: " .. tostring(res)
+        end
+      end,
+      openInBuyTab = function(iid)
+        if SwitchPage then SwitchPage("gaps") end
+        if iid then
+          state.selectedItemID = iid
+          UI.RefreshDealList()
+          UI.RefreshRightPanel()
+          if state.isAHOpen then H.RefreshSelectedSingle() end
+        end
+      end,
+    })
+  end
+
   -- === Страница «Тренды» (рыночный календарь по часам, дням недели и 30 дням) ===
   local trendsPanel = CreateFrame("Frame", nil, mainFrame, "BackdropTemplate")
   refs.trendsPanel = trendsPanel
@@ -7255,9 +7343,10 @@ local function BuildMainUI()
     { key = "bag",    label = "Продажа",   r = 0.08, g = 0.34, b = 0.56, subtitle = "Продажа",                  side = true },
     { key = "active", label = "Мои лоты",  r = 0.46, g = 0.24, b = 0.14, subtitle = "Мои лоты",                 side = true },
     { key = "stats",  label = "Итоги",     r = 0.36, g = 0.22, b = 0.50, subtitle = "Итоги",                    side = true },
-    { key = "trends", label = "Тренды",    r = 0.06, g = 0.34, b = 0.50, subtitle = "Тренды и лучшие часы",     side = true, refGroup = true },
-    { key = "crates", label = "Ящики",     r = 0.08, g = 0.42, b = 0.36, subtitle = "Справочник ящиков",        side = true, refGroup = true },
-    { key = "profs",  label = "Профессии", r = 0.46, g = 0.32, b = 0.10, subtitle = "Профессии (1–300)",        side = true, refGroup = true },
+    { key = "trends",  label = "Тренды",    r = 0.06, g = 0.34, b = 0.50, subtitle = "Тренды и лучшие часы",     side = true, refGroup = true },
+    { key = "crates",  label = "Ящики",     r = 0.08, g = 0.42, b = 0.36, subtitle = "Справочник ящиков",        side = true, refGroup = true },
+    { key = "alchemy", label = "Алхимия",   r = 0.08, g = 0.46, b = 0.28, subtitle = "Алхимия",                  side = true, refGroup = true },
+    { key = "profs",   label = "Профессии", r = 0.46, g = 0.32, b = 0.10, subtitle = "Профессии (1–300)",        side = true, refGroup = true },
   }
 
   local function UpdateSideTabsVisual()
@@ -7330,14 +7419,18 @@ local function BuildMainUI()
 
     local isProfs = (mode == "profs")
     local isCrates = (mode == "crates")
+    local isAlchemy = (mode == "alchemy")
     local isTrends = (mode == "trends")
     local isDE = (mode == "de")
-    local isFullPanel = (isProfs or isCrates or isTrends or isDE)
+    local isFullPanel = (isProfs or isCrates or isAlchemy or isTrends or isDE)
     if refs.profsPanel then
       if isProfs then refs.profsPanel:Show() else refs.profsPanel:Hide() end
     end
     if refs.cratesPanel then
       if isCrates then refs.cratesPanel:Show() else refs.cratesPanel:Hide() end
+    end
+    if refs.alchemyPanel then
+      if isAlchemy then refs.alchemyPanel:Show() else refs.alchemyPanel:Hide() end
     end
     if refs.trendsPanel then
       if isTrends then refs.trendsPanel:Show() else refs.trendsPanel:Hide() end
@@ -7406,6 +7499,10 @@ local function BuildMainUI()
     elseif mode == "crates" then
       if NS.Crates and NS.Crates.Refresh then
         NS.Crates.Refresh()
+      end
+    elseif mode == "alchemy" then
+      if NS.Alchemy and NS.Alchemy.Refresh then
+        NS.Alchemy.Refresh()
       end
     elseif mode == "trends" then
       if NS.Trends and NS.Trends.Refresh then
@@ -8501,6 +8598,8 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
       H.RebuildDealsAndRefresh()
     elseif state.viewMode == "crates" and NS.Crates and NS.Crates.Refresh then
       NS.Crates.Refresh()
+    elseif state.viewMode == "alchemy" and NS.Alchemy and NS.Alchemy.Refresh then
+      NS.Alchemy.Refresh()
     elseif state.viewMode == "profs" and NS.Professions and NS.Professions.Refresh then
       NS.Professions.Refresh()
     end
@@ -8514,6 +8613,7 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     if NS.Match3 and NS.Match3.Hide then NS.Match3.Hide() end
     if NS.Professions and NS.Professions.HideModal then NS.Professions.HideModal() end
     if NS.Crates and NS.Crates.CancelPending then NS.Crates.CancelPending() end
+    if NS.Alchemy and NS.Alchemy.CancelPending then NS.Alchemy.CancelPending() end
     if NS.Disenchant and NS.Disenchant.OnAHClosed then NS.Disenchant.OnAHClosed() end
     if NS.RiskGuard and NS.RiskGuard.HideModals then NS.RiskGuard.HideModals() end
     if refs.moreMenu then refs.moreMenu:Hide() end
@@ -8536,6 +8636,10 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     end
     if NS.Crates and NS.Crates.IsBuyPending and NS.Crates.IsBuyPending() then
       NS.Crates.OnPriceUpdated(newUnitPrice, newTotalPrice)
+      return
+    end
+    if NS.Alchemy and NS.Alchemy.IsBuyPending and NS.Alchemy.IsBuyPending() then
+      NS.Alchemy.OnPriceUpdated(newUnitPrice, newTotalPrice)
       return
     end
     local pp = state.pendingPurchase
@@ -8571,6 +8675,10 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
       NS.Crates.OnPurchaseFailed("Лот уже выкупили! Нажми «Обновить» и попробуй ещё раз.")
       return
     end
+    if NS.Alchemy and NS.Alchemy.IsBuyPending and NS.Alchemy.IsBuyPending() then
+      NS.Alchemy.OnPurchaseFailed("Лот уже выкупили! Нажми «Обновить» и попробуй ещё раз.")
+      return
+    end
     externalBuy = nil
     H.CancelPendingPurchase(true)
     H.SetActionMsg("Лот уже успели выкупить! Нажми «Обновить».", 1.0, 0.4, 0.4)
@@ -8583,6 +8691,11 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     end
     if NS.Crates and NS.Crates.IsBuyPending and NS.Crates.IsBuyPending() then
       NS.Crates.OnPurchaseSucceeded()
+      H.UpdateMoneyDisplay()
+      return
+    end
+    if NS.Alchemy and NS.Alchemy.IsBuyPending and NS.Alchemy.IsBuyPending() then
+      NS.Alchemy.OnPurchaseSucceeded()
       H.UpdateMoneyDisplay()
       return
     end
@@ -8643,6 +8756,10 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
       NS.Crates.OnPurchaseFailed("Покупка не прошла (цена изменилась или не хватило голды).")
       return
     end
+    if NS.Alchemy and NS.Alchemy.IsBuyPending and NS.Alchemy.IsBuyPending() then
+      NS.Alchemy.OnPurchaseFailed("Покупка не прошла (цена изменилась или не хватило голды).")
+      return
+    end
     H.CancelPendingPurchase(true)
     H.SetActionMsg("Покупка не прошла (цена изменилась или не хватило голды).", 1.0, 0.4, 0.4)
 
@@ -8674,6 +8791,9 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
       if wasPostAll and pi then
         H.SetStatus(string.format("Выставлено: %s (%d шт)! Жми кнопку дальше.", pi.name or "?", pi.qty or 1), 0.2, 0.95, 0.55)
       end
+      if pi and pi.fromAlchemy and NS.Alchemy and NS.Alchemy.OnPostSucceeded then
+        NS.Alchemy.OnPostSucceeded(pi)
+      end
       if refs.updatePostAllBtnFn then refs.updatePostAllBtnFn() end
       C_Timer.After(wasPostAll and 0.20 or 0.40, function()
         H.RefreshDisciplineState()
@@ -8695,6 +8815,8 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
       if pi and pi.fromPostAll and pi.itemID then
         state.postAllSkippedIds[pi.itemID] = true
         H.SetStatus(string.format("Пропустил «%s»: %s (жми дальше!)", pi.name or "?", tostring(arg2)), 1.0, 0.50, 0.35)
+      elseif pi and pi.fromAlchemy and NS.Alchemy and NS.Alchemy.OnPostFailed then
+        NS.Alchemy.OnPostFailed(arg2)
       else
         H.SetStatus("Аукцион: " .. tostring(arg2), 1.0, 0.4, 0.4)
       end
@@ -8713,6 +8835,8 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
       NS.Professions.OnPurchaseFailed("Аукцион: " .. tostring(arg2))
     elseif NS.Crates and NS.Crates.IsBuyPending and NS.Crates.IsBuyPending() and arg2 then
       NS.Crates.OnPurchaseFailed("Аукцион: " .. tostring(arg2))
+    elseif NS.Alchemy and NS.Alchemy.IsBuyPending and NS.Alchemy.IsBuyPending() and arg2 then
+      NS.Alchemy.OnPurchaseFailed("Аукцион: " .. tostring(arg2))
     end
 
   elseif event == "SKILL_LINES_CHANGED" then
@@ -8727,6 +8851,8 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
         NS.Professions.Refresh()
       elseif state.viewMode == "crates" and NS.Crates and NS.Crates.Refresh then
         NS.Crates.Refresh()
+      elseif state.viewMode == "alchemy" and NS.Alchemy and NS.Alchemy.Refresh then
+        NS.Alchemy.Refresh()
       elseif state.viewMode == "bag" and event == "BAG_UPDATE_DELAYED" then
         H.RebuildDealsAndRefresh()
       else
