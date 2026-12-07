@@ -587,10 +587,26 @@ function H.RefreshRightPanel()
   local qClr = (cr.quality == 2) and "|cff34d399" or "|cffffd100"
   cRefs.selCrateTitle:SetText(qClr .. cr.shortName .. "|r")
   local qWord = (cr.quality == 2) and "|cff34d399Зелёный x2|r" or "|cffffffffБелый|r"
-  cRefs.selCrateSub:SetText(string.format(
-    "%s • |cff38bdf8%d бадж./шт|r (всего |cff38bdf8%d|r) • В сумке: %d",
-    qWord, ev.badgesEach, ev.badgesTotal, ev.inBagCrates
-  ))
+  local bh = GapScannerDB and GapScannerDB.buyHistory and GapScannerDB.buyHistory[cr.id]
+  local avgBuyU = (type(bh) == "table" and (bh.avgUnit or 0) > 0) and bh.avgUnit or 0
+  local fs = (NS.RiskGuard and NS.RiskGuard.ComputeFIFOState and GapScannerDB) and NS.RiskGuard.ComputeFIFOState(GapScannerDB) or nil
+  local lastSale = fs and fs.lastSaleByItem and fs.lastSaleByItem[cr.id] or nil
+  local liveMin = ev.crateAvg or 0
+  local histBits = { string.format("%s • |cff38bdf8%d бадж.|r • Деп 1c", qWord, ev.badgesEach) }
+  if avgBuyU > 0 then
+    table.insert(histBits, "Ср.закуп: " .. NS.FormatMoneyPlain(avgBuyU))
+  end
+  if lastSale and (lastSale.unitPrice or 0) > 0 then
+    local ageH = math.max(0, math.floor((time() - (lastSale.ts or time())) / 3600))
+    local margin = (liveMin > 0) and (math.floor(lastSale.unitPrice * 0.95) - liveMin) or nil
+    local mStr = ""
+    if margin then
+      mStr = string.format(" (%s%s)", margin >= 0 and "|cff34d399+" or "|cffff6b6b-", NS.FormatMoneyPlain(math.abs(margin)) .. "|r")
+    end
+    table.insert(histBits, string.format("Посл.прод: %s (%dч назад)%s", NS.FormatMoneyPlain(lastSale.unitPrice), ageH, mStr))
+  end
+  cRefs.selCrateSub:SetText(table.concat(histBits, " • "))
+  if cRefs.goToBuyCrateBtn then cRefs.goToBuyCrateBtn:SetEnabledVisual(true) end
 
   -- ===== ШАГ 1: ПУСТЫЕ ЯЩИКИ =====
   local pending = cState.pendingBuy
@@ -1550,12 +1566,21 @@ function Crates.Build(parent, hostCallbacks)
   cRefs.selCrateTitle:SetWordWrap(false)
   if cRefs.selCrateTitle.SetMaxLines then cRefs.selCrateTitle:SetMaxLines(1) end
 
-  local scanOneBtn = H.CreateBtn(rightPane, 72, 22, "Обновить", 0.12, 0.28, 0.38)
+  local scanOneBtn = H.CreateBtn(rightPane, 66, 22, "Обновить", 0.12, 0.28, 0.38)
   scanOneBtn:SetPoint("TOPRIGHT", -8, -10)
   cRefs.scanOneBtn = scanOneBtn
   scanOneBtn:SetScript("OnClick", function()
     if cState.selectedCrateId then
       H.ScanSingleCrate(cState.selectedCrateId)
+    end
+  end)
+
+  local goToBuyCrateBtn = H.CreateBtn(rightPane, 76, 22, "В Скупку ->", 0.06, 0.44, 0.48)
+  goToBuyCrateBtn:SetPoint("RIGHT", scanOneBtn, "LEFT", -4, 0)
+  cRefs.goToBuyCrateBtn = goToBuyCrateBtn
+  goToBuyCrateBtn:SetScript("OnClick", function()
+    if cState.selectedCrateId and cState.host and cState.host.openInBuyTab then
+      cState.host.openInBuyTab(cState.selectedCrateId)
     end
   end)
 
@@ -1628,6 +1653,13 @@ function Crates.Build(parent, hostCallbacks)
   crateBuyBtn:SetScript("OnClick", function()
     local cr = cState.selectedCrateId and NS.CratesById and NS.CratesById[cState.selectedCrateId]
     if not cr then return end
+    if NS.RiskGuard and NS.RiskGuard.CheckDailyStop and GapScannerDB then
+      local ds = NS.RiskGuard.CheckDailyStop(GapScannerDB)
+      if ds and ds.blocked then
+        H.SetMsg("ДНЕВНОЙ СТОП (-" .. tostring(GapScannerDB.dailyStopLossGold or 3) .. "g): покупки закрыты до 04:00!", 1.0, 0.35, 0.35)
+        return
+      end
+    end
     H.StartStepBuy("crate", cr.id, cQInp:GetText(), cr.shortName, cr.id)
   end)
 
