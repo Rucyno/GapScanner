@@ -1755,14 +1755,6 @@ function DE.Build(panel, host)
       H.SetActionMsg("Аукцион закрыт!", 1.0, 0.4, 0.4)
       return
     end
-    -- G4: Дневной стоп-лосс (-3g) блокирует покупки во всех вкладках
-    if NS.RiskGuard and NS.RiskGuard.CheckDailyStop then
-      local ds = NS.RiskGuard.CheckDailyStop(GapScannerDB)
-      if ds and ds.blocked then
-        H.SetActionMsg("ДНЕВНОЙ СТОП-ЛОСС: покупки заблокированы до 04:00!", 1.0, 0.30, 0.30)
-        return
-      end
-    end
     local cash = GetMoney and GetMoney() or 0
     if cash < lot.buyout then
       H.SetActionMsg("Не хватает золота на покупку этого лота!", 1.0, 0.4, 0.4)
