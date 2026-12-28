@@ -291,6 +291,7 @@ local aState = {
   qty = 20,              -- целевое кол-во крафтов (в ручном режиме)
   autoQty = true,        -- умный подбор целого стака (20/40/60) по спросу и стакану
   minRoi20 = true,       -- фильтр чистой маржи >= 20%
+  minProfit3g = true,    -- фильтр итогового профита >= 3g за партию
   deductBags = false,    -- вычитать собранные ресурсы из сумок при подсчёте затрат
   onlyProfit = false,    -- показывать только прибыльные рецепты (профит > 0)
   onlyWithBags = false,  -- показывать только рецепты, где в сумках уже есть хоть какие-то реагенты
@@ -489,6 +490,9 @@ function H.LoadSettings()
   if GapScannerDB.alchemyMinRoi20 ~= nil then
     aState.minRoi20 = GapScannerDB.alchemyMinRoi20 and true or false
   end
+  if GapScannerDB.alchemyMinProfit3g ~= nil then
+    aState.minProfit3g = GapScannerDB.alchemyMinProfit3g and true or false
+  end
   if GapScannerDB.alchemyDeductBags ~= nil then
     aState.deductBags = GapScannerDB.alchemyDeductBags and true or false
   end
@@ -520,6 +524,7 @@ function H.SaveSettings()
   GapScannerDB.alchemyQty = aState.qty
   GapScannerDB.alchemyAutoQty = aState.autoQty
   GapScannerDB.alchemyMinRoi20 = aState.minRoi20
+  GapScannerDB.alchemyMinProfit3g = aState.minProfit3g
   GapScannerDB.alchemyDeductBags = aState.deductBags
   GapScannerDB.alchemyOnlyProfit = aState.onlyProfit
   GapScannerDB.alchemyOnlyWithBags = aState.onlyWithBags
@@ -1803,6 +1808,7 @@ function H.UpdateTopControlsVisual()
   if aRefs.deductCb then aRefs.deductCb:SetChecked(aState.deductBags) end
   if aRefs.profitCb then aRefs.profitCb:SetChecked(aState.onlyProfit) end
   if aRefs.roi20Cb then aRefs.roi20Cb:SetChecked(aState.minRoi20) end
+  if aRefs.min3gCb then aRefs.min3gCb:SetChecked(aState.minProfit3g) end
   if aRefs.bagsCb then aRefs.bagsCb:SetChecked(aState.onlyWithBags) end
   if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
   if aRefs.top10Btn then
@@ -1853,9 +1859,10 @@ function Alchemy.Refresh()
     local passCat = (aState.catFilter == "all" or rec.cat == aState.catFilter)
     local passProfit = (not aState.onlyProfit) or (ev.displayProfit ~= nil and ev.displayProfit > 0)
     local passRoi = (not aState.minRoi20) or (ev.roiPct ~= nil and ev.roiPct >= 20)
+    local passMin3g = (not aState.minProfit3g) or (ev.displayProfit ~= nil and ev.displayProfit >= 30000)
     local passBags = (not aState.onlyWithBags) or ev.hasAnyNonVendorInBag
 
-    if passCat and passProfit and passRoi and passBags then
+    if passCat and passProfit and passRoi and passMin3g and passBags then
       table.insert(evaluated, ev)
       if ev.allLive then liveCount = liveCount + 1 end
       if ev.displayProfit ~= nil and ev.displayProfit > 0 then
@@ -2323,7 +2330,7 @@ function Alchemy.Build(parent, hostCallbacks)
 
   local roi20Cb = CreateFrame("CheckButton", nil, topBar2, "UICheckButtonTemplate")
   roi20Cb:SetSize(20, 20)
-  roi20Cb:SetPoint("LEFT", deductLbl, "RIGHT", 8, 0)
+  roi20Cb:SetPoint("LEFT", deductLbl, "RIGHT", 6, 0)
   roi20Cb:SetChecked(aState.minRoi20)
   roi20Cb:SetScript("OnClick", function(self)
     aState.minRoi20 = self:GetChecked() and true or false
@@ -2335,9 +2342,23 @@ function Alchemy.Build(parent, hostCallbacks)
   roi20Lbl:SetPoint("LEFT", roi20Cb, "RIGHT", 1, 0)
   roi20Lbl:SetText("ROI>=20%")
 
+  local min3gCb = CreateFrame("CheckButton", nil, topBar2, "UICheckButtonTemplate")
+  min3gCb:SetSize(20, 20)
+  min3gCb:SetPoint("LEFT", roi20Lbl, "RIGHT", 6, 0)
+  min3gCb:SetChecked(aState.minProfit3g)
+  min3gCb:SetScript("OnClick", function(self)
+    aState.minProfit3g = self:GetChecked() and true or false
+    H.SaveSettings()
+    Alchemy.Refresh()
+  end)
+  aRefs.min3gCb = min3gCb
+  local min3gLbl = topBar2:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  min3gLbl:SetPoint("LEFT", min3gCb, "RIGHT", 1, 0)
+  min3gLbl:SetText(">=3g")
+
   local profitCb = CreateFrame("CheckButton", nil, topBar2, "UICheckButtonTemplate")
   profitCb:SetSize(20, 20)
-  profitCb:SetPoint("LEFT", roi20Lbl, "RIGHT", 8, 0)
+  profitCb:SetPoint("LEFT", min3gLbl, "RIGHT", 6, 0)
   profitCb:SetChecked(aState.onlyProfit)
   profitCb:SetScript("OnClick", function(self)
     aState.onlyProfit = self:GetChecked() and true or false
@@ -2390,13 +2411,22 @@ function Alchemy.Build(parent, hostCallbacks)
     local function PushEval(ev)
       if not ev or not ev.recipe then return end
       local vials = {}
+      local herbs = {}
       for _, rg in ipairs(ev.reagents or {}) do
         if rg.isVendor and (rg.needQty or 0) > 0 then
           vials[rg.id] = (vials[rg.id] or 0) + rg.needQty
+        elseif (not rg.isVendor) and (rg.buyQty or rg.needQty or 0) > 0 then
+          local qBuy = aState.deductBags and (rg.buyQty or 0) or (rg.needQty or 0)
+          if qBuy > 0 then
+            herbs[rg.id] = {
+              qty = qBuy,
+              name = rg.name or ("#" .. tostring(rg.id)),
+            }
+          end
         end
       end
       local outTotal = (ev.targetQty or 1) * math.max(1, ev.recipe.outQty or 1)
-      NS.CraftChecklist.AddRecipe(ev.recipe.recipeID, ev.outName or ev.recipe.name, outTotal, vials)
+      NS.CraftChecklist.AddRecipe(ev.recipe.recipeID, ev.outName or ev.recipe.name, outTotal, vials, herbs)
     end
     if aState.selectedRecipeId and aState.evalByRecipe[aState.selectedRecipeId] then
       PushEval(aState.evalByRecipe[aState.selectedRecipeId])
@@ -2410,9 +2440,10 @@ function Alchemy.Build(parent, hostCallbacks)
         end
       end
       if added > 0 then
-        H.SetMsg(string.format("Добавлено в чек-лист: %d плюсовых рецептов!", added), 0.35, 0.95, 0.65)
+        H.SetMsg(string.format("Добавлено в чек-лист: %d рецептов!", added), 0.35, 0.95, 0.65)
       else
-        H.SetMsg("Выбери рецепт в таблице или просканируй цены, чтобы добавить в чек-лист.", 1.0, 0.78, 0.35)
+        NS.CraftChecklist.Show()
+        H.SetMsg("Сначала нажми «Скан цен АН» или выбери рецепт в таблице.", 1.0, 0.78, 0.35)
       end
     end
   end)
@@ -2984,4 +3015,441 @@ end
 
 function Alchemy.CancelPending()
   H.CancelBuy(true)
+end
+
+
+-- ==================== ПЛАВАЮЩИЙ ЧЕК-ЛИСТ КРАФТА (работает сразу после /reload!) ====================
+do
+  local CL = {}
+  NS.CraftChecklist = CL
+
+  local VENDOR_ORDER = { 3371, 3372, 8925, 18256 }
+  local VENDOR_META = {
+    [3371]  = { name = "Пустая колба",        priceText = "4c" },
+    [3372]  = { name = "Освинцованная колба", priceText = "36c" },
+    [8925]  = { name = "Хрустальная колба",   priceText = "4s 50c" },
+    [18256] = { name = "Зачарованная колба",  priceText = "50s" },
+  }
+
+  local clFrame = nil
+  local contentFrame = nil
+  local scrollFrame = nil
+  local scrollChild = nil
+  local collapseBtn = nil
+  local titleText = nil
+  local footerFrame = nil
+  local rowPool = {}
+  local activeRows = {}
+  local isCollapsed = false
+
+  local function EnsureDB()
+    GapScannerDB = GapScannerDB or {}
+    GapScannerDB.craftChecklist = GapScannerDB.craftChecklist or {
+      items = {},
+      vialsDone = {},
+      herbsDone = {},
+      collapsed = false,
+    }
+    GapScannerDB.craftChecklist.items = GapScannerDB.craftChecklist.items or {}
+    GapScannerDB.craftChecklist.vialsDone = GapScannerDB.craftChecklist.vialsDone or {}
+    GapScannerDB.craftChecklist.herbsDone = GapScannerDB.craftChecklist.herbsDone or {}
+    return GapScannerDB.craftChecklist
+  end
+
+  local function CreateMiniBtn(parent, w, h, text, r, g, b)
+    local btn = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    btn:SetSize(w, h)
+    btn:SetBackdrop(BACKDROP_MAIN)
+    btn:SetBackdropColor(r, g, b, 0.95)
+    btn:SetBackdropBorderColor(0.28, 0.40, 0.54, 1.0)
+    local fs = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    fs:SetPoint("CENTER", 0, 0)
+    fs:SetText(text)
+    btn.label = fs
+    btn:SetScript("OnEnter", function(self) self:SetBackdropBorderColor(0.0, 0.85, 1.0, 1.0) end)
+    btn:SetScript("OnLeave", function(self) self:SetBackdropBorderColor(0.28, 0.40, 0.54, 1.0) end)
+    return btn
+  end
+
+  local function AcquireRow()
+    local r = table.remove(rowPool)
+    if not r then
+      r = CreateFrame("Frame", nil, scrollChild)
+      r:SetHeight(22)
+      r.cb = CreateFrame("CheckButton", nil, r, "UICheckButtonTemplate")
+      r.cb:SetSize(20, 20)
+      r.cb:SetPoint("LEFT", 0, 0)
+
+      r.delBtn = CreateFrame("Button", nil, r)
+      r.delBtn:SetSize(16, 16)
+      r.delBtn:SetPoint("RIGHT", -2, 0)
+      r.delBtn.fs = r.delBtn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+      r.delBtn.fs:SetPoint("CENTER", 0, 0)
+      r.delBtn.fs:SetText("|cffff6666x|r")
+
+      r.txt = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      r.txt:SetPoint("LEFT", r.cb, "RIGHT", 2, 0)
+      r.txt:SetPoint("RIGHT", r.delBtn, "LEFT", -4, 0)
+      r.txt:SetJustifyH("LEFT")
+      r.txt:SetWordWrap(false)
+
+      r.hdr = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+      r.hdr:SetPoint("LEFT", 4, 0)
+      r.hdr:SetPoint("RIGHT", -4, 0)
+      r.hdr:SetJustifyH("LEFT")
+    end
+    r:SetParent(scrollChild)
+    r:Show()
+    table.insert(activeRows, r)
+    return r
+  end
+
+  local function ReleaseAllRows()
+    for _, r in ipairs(activeRows) do
+      r:Hide()
+      r.cb:SetScript("OnClick", nil)
+      r.delBtn:SetScript("OnClick", nil)
+      table.insert(rowPool, r)
+    end
+    wipe(activeRows)
+  end
+
+  local function EnsureFrame()
+    if clFrame then return clFrame end
+    local db = EnsureDB()
+    isCollapsed = db.collapsed and true or false
+
+    clFrame = CreateFrame("Frame", "GapScannerCraftChecklistFrame", UIParent, "BackdropTemplate")
+    clFrame:SetSize(316, 360)
+    clFrame:SetFrameStrata("DIALOG")
+    clFrame:SetFrameLevel(40)
+    clFrame:SetMovable(true)
+    clFrame:EnableMouse(true)
+    clFrame:SetClampedToScreen(true)
+    clFrame:SetBackdrop(BACKDROP_MAIN)
+    clFrame:SetBackdropColor(0.04, 0.06, 0.10, 0.96)
+    clFrame:SetBackdropBorderColor(0.18, 0.56, 0.72, 1.0)
+
+    if db.pos and db.pos.p then
+      clFrame:SetPoint(db.pos.p, UIParent, db.pos.rp or db.pos.p, db.pos.x or 0, db.pos.y or 0)
+    else
+      clFrame:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -24, -140)
+    end
+
+    local header = CreateFrame("Frame", nil, clFrame, "BackdropTemplate")
+    header:SetPoint("TOPLEFT", 1, -1)
+    header:SetPoint("TOPRIGHT", -1, -1)
+    header:SetHeight(26)
+    header:SetBackdrop(BACKDROP_MAIN)
+    header:SetBackdropColor(0.07, 0.12, 0.19, 1.0)
+    header:SetBackdropBorderColor(0.15, 0.30, 0.44, 1.0)
+    header:EnableMouse(true)
+    header:RegisterForDrag("LeftButton")
+    header:SetScript("OnDragStart", function() clFrame:StartMoving() end)
+    header:SetScript("OnDragStop", function()
+      clFrame:StopMovingOrSizing()
+      local p, _, rp, x, y = clFrame:GetPoint()
+      EnsureDB().pos = { p = p, rp = rp, x = math.floor((x or 0) + 0.5), y = math.floor((y or 0) + 0.5) }
+    end)
+
+    titleText = header:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    titleText:SetPoint("LEFT", 8, 0)
+    titleText:SetText("|cff00e5ffЧек-лист крафта|r")
+
+    local closeBtn = CreateMiniBtn(header, 20, 18, "X", 0.42, 0.12, 0.14)
+    closeBtn:SetPoint("RIGHT", -4, 0)
+    closeBtn:SetScript("OnClick", function() clFrame:Hide() end)
+
+    collapseBtn = CreateMiniBtn(header, 20, 18, isCollapsed and "+" or "-", 0.12, 0.22, 0.34)
+    collapseBtn:SetPoint("RIGHT", closeBtn, "LEFT", -4, 0)
+    collapseBtn:SetScript("OnClick", function()
+      isCollapsed = not isCollapsed
+      EnsureDB().collapsed = isCollapsed
+      CL.Refresh()
+    end)
+
+    contentFrame = CreateFrame("Frame", nil, clFrame)
+    contentFrame:SetPoint("TOPLEFT", 6, -30)
+    contentFrame:SetPoint("BOTTOMRIGHT", -6, 30)
+
+    scrollFrame = CreateFrame("ScrollFrame", nil, contentFrame, "UIPanelScrollFrameTemplate")
+    scrollFrame:SetPoint("TOPLEFT", 0, 0)
+    scrollFrame:SetPoint("BOTTOMRIGHT", -22, 0)
+
+    scrollChild = CreateFrame("Frame", nil, scrollFrame)
+    scrollChild:SetSize(278, 100)
+    scrollFrame:SetScrollChild(scrollChild)
+
+    footerFrame = CreateFrame("Frame", nil, clFrame)
+    footerFrame:SetPoint("BOTTOMLEFT", 6, 4)
+    footerFrame:SetPoint("BOTTOMRIGHT", -6, 4)
+    footerFrame:SetHeight(22)
+
+    local clearDoneBtn = CreateMiniBtn(footerFrame, 140, 20, "Убрать готовое", 0.12, 0.28, 0.20)
+    clearDoneBtn:SetPoint("LEFT", 0, 0)
+    clearDoneBtn:SetScript("OnClick", function()
+      local d = EnsureDB()
+      local kept = {}
+      for _, it in ipairs(d.items) do
+        if not it.done then table.insert(kept, it) end
+      end
+      d.items = kept
+      if #kept == 0 then
+        wipe(d.vialsDone)
+        wipe(d.herbsDone)
+      end
+      CL.Refresh()
+      if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
+    end)
+
+    local clearAllBtn = CreateMiniBtn(footerFrame, 114, 20, "Очистить всё", 0.32, 0.14, 0.16)
+    clearAllBtn:SetPoint("RIGHT", 0, 0)
+    clearAllBtn:SetScript("OnClick", function()
+      local d = EnsureDB()
+      wipe(d.items)
+      wipe(d.vialsDone)
+      wipe(d.herbsDone)
+      CL.Refresh()
+      if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
+    end)
+
+    clFrame:Hide()
+    return clFrame
+  end
+
+  function CL.GetPendingCount()
+    local d = EnsureDB()
+    local n = 0
+    for _, it in ipairs(d.items) do
+      if not it.done then n = n + 1 end
+    end
+    return n
+  end
+
+  function CL.AddRecipe(recipeID, name, qty, vialsMap, herbsMap)
+    local d = EnsureDB()
+    qty = math.max(1, math.floor(tonumber(qty) or 1))
+    for _, it in ipairs(d.items) do
+      if it.recipeID == recipeID then
+        it.name = name or it.name
+        it.qty = qty
+        it.done = false
+        it.vials = vialsMap or it.vials or {}
+        it.herbs = herbsMap or it.herbs or {}
+        CL.Show()
+        CL.Refresh()
+        if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
+        return
+      end
+    end
+    table.insert(d.items, {
+      recipeID = recipeID,
+      name = name or ("Рецепт #" .. tostring(recipeID)),
+      qty = qty,
+      done = false,
+      vials = vialsMap or {},
+      herbs = herbsMap or {},
+    })
+    CL.Show()
+    CL.Refresh()
+    if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
+  end
+
+  function CL.Refresh()
+    local f = EnsureFrame()
+    local d = EnsureDB()
+
+    local pending = CL.GetPendingCount()
+    local total = #d.items
+    titleText:SetText(string.format("|cff00e5ffЧек-лист крафта|r |cff9ab0c8(%d/%d)|r", total - pending, total))
+    collapseBtn.label:SetText(isCollapsed and "+" or "-")
+
+    if isCollapsed then
+      contentFrame:Hide()
+      footerFrame:Hide()
+      f:SetHeight(28)
+      return
+    end
+
+    contentFrame:Show()
+    footerFrame:Show()
+    ReleaseAllRows()
+
+    local y = -2
+    local function AddHeader(text)
+      local r = AcquireRow()
+      r:SetPoint("TOPLEFT", 0, y)
+      r:SetPoint("RIGHT", scrollChild, "RIGHT", 0, 0)
+      r:SetHeight(18)
+      r.cb:Hide()
+      r.delBtn:Hide()
+      r.txt:Hide()
+      r.hdr:Show()
+      r.hdr:SetText(text)
+      y = y - 20
+    end
+
+    if total == 0 then
+      AddHeader("|cff8899aaСписок пуст.|r")
+      AddHeader("|cff7088a0Нажми «+ В план» во вкладке Алхимия.|r")
+      scrollChild:SetHeight(60)
+      f:SetHeight(130)
+      return
+    end
+
+    -- 1. Травы/реагенты на АХ (суммарно по невыполненным рецептам)
+    local herbTotals = {}
+    local herbList = {}
+    for _, it in ipairs(d.items) do
+      if not it.done and type(it.herbs) == "table" then
+        for hid, hinfo in pairs(it.herbs) do
+          local hq = (type(hinfo) == "table" and tonumber(hinfo.qty)) or tonumber(hinfo) or 0
+          local hnm = (type(hinfo) == "table" and hinfo.name) or ("#" .. tostring(hid))
+          if hq > 0 then
+            if not herbTotals[hid] then
+              herbTotals[hid] = { id = hid, name = hnm, qty = 0 }
+              table.insert(herbList, herbTotals[hid])
+            end
+            herbTotals[hid].qty = herbTotals[hid].qty + hq
+          end
+        end
+      end
+    end
+    table.sort(herbList, function(a, b) return a.qty > b.qty end)
+
+    if #herbList > 0 then
+      AddHeader("|cff66d9ffДокупить на АХ:|r")
+      for _, h in ipairs(herbList) do
+        local r = AcquireRow()
+        r:SetPoint("TOPLEFT", 0, y)
+        r:SetPoint("RIGHT", scrollChild, "RIGHT", 0, 0)
+        r:SetHeight(22)
+        r.hdr:Hide()
+        r.delBtn:Hide()
+        r.cb:Show()
+        r.txt:Show()
+        local isDone = d.herbsDone[h.id] and true or false
+        r.cb:SetChecked(isDone)
+        if isDone then
+          r.txt:SetText(string.format("|cff627a68%s x%d|r", h.name, h.qty))
+        else
+          r.txt:SetText(string.format("|cffe8f2ff%s|r |cff66d9ffx%d|r", h.name, h.qty))
+        end
+        local capId = h.id
+        r.cb:SetScript("OnClick", function(self)
+          EnsureDB().herbsDone[capId] = self:GetChecked() and true or false
+          CL.Refresh()
+        end)
+        y = y - 22
+      end
+      y = y - 6
+    end
+
+    -- 2. Колбы у NPC
+    local vialTotals = {}
+    local hasVials = false
+    for _, it in ipairs(d.items) do
+      if not it.done and type(it.vials) == "table" then
+        for vid, vq in pairs(it.vials) do
+          local nq = tonumber(vq) or 0
+          if nq > 0 then
+            vialTotals[vid] = (vialTotals[vid] or 0) + nq
+            hasVials = true
+          end
+        end
+      end
+    end
+
+    if hasVials then
+      AddHeader("|cffffd166Колбы у NPC:|r")
+      for _, vid in ipairs(VENDOR_ORDER) do
+        local vq = vialTotals[vid]
+        if vq and vq > 0 then
+          local meta = VENDOR_META[vid]
+          local r = AcquireRow()
+          r:SetPoint("TOPLEFT", 0, y)
+          r:SetPoint("RIGHT", scrollChild, "RIGHT", 0, 0)
+          r:SetHeight(22)
+          r.hdr:Hide()
+          r.delBtn:Hide()
+          r.cb:Show()
+          r.txt:Show()
+          local isDone = d.vialsDone[vid] and true or false
+          r.cb:SetChecked(isDone)
+          local nm = meta and meta.name or ("Колба #" .. tostring(vid))
+          local pr = meta and meta.priceText or ""
+          if isDone then
+            r.txt:SetText(string.format("|cff627a68%s x%d (%s)|r", nm, vq, pr))
+          else
+            r.txt:SetText(string.format("|cffe8f2ff%s|r |cff38e59bx%d|r |cff8aa0b8(%s)|r", nm, vq, pr))
+          end
+          local capVid = vid
+          r.cb:SetScript("OnClick", function(self)
+            EnsureDB().vialsDone[capVid] = self:GetChecked() and true or false
+            CL.Refresh()
+          end)
+          y = y - 22
+        end
+      end
+      y = y - 6
+    end
+
+    -- 3. Что скрафтить
+    AddHeader("|cff38e59bСкрафтить (отмечай готовое):|r")
+    for idx, it in ipairs(d.items) do
+      local r = AcquireRow()
+      r:SetPoint("TOPLEFT", 0, y)
+      r:SetPoint("RIGHT", scrollChild, "RIGHT", 0, 0)
+      r:SetHeight(22)
+      r.hdr:Hide()
+      r.cb:Show()
+      r.delBtn:Show()
+      r.txt:Show()
+      r.cb:SetChecked(it.done and true or false)
+      if it.done then
+        r.txt:SetText(string.format("|cff627a68%s x%d  [готово]|r", it.name, it.qty))
+      else
+        r.txt:SetText(string.format("|cffffffff%s|r |cffffd166x%d|r", it.name, it.qty))
+      end
+      local capIdx = idx
+      r.cb:SetScript("OnClick", function(self)
+        local item = EnsureDB().items[capIdx]
+        if item then item.done = self:GetChecked() and true or false end
+        CL.Refresh()
+        if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
+      end)
+      r.delBtn:SetScript("OnClick", function()
+        table.remove(EnsureDB().items, capIdx)
+        CL.Refresh()
+        if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
+      end)
+      y = y - 22
+    end
+
+    local contentH = math.max(60, -y + 6)
+    scrollChild:SetHeight(contentH)
+    local winH = math.min(460, math.max(160, contentH + 68))
+    f:SetHeight(winH)
+  end
+
+  function CL.Show()
+    local f = EnsureFrame()
+    CL.Refresh()
+    f:Show()
+  end
+
+  function CL.Toggle()
+    local f = EnsureFrame()
+    if f:IsShown() then
+      f:Hide()
+    else
+      CL.Refresh()
+      f:Show()
+    end
+  end
+
+  SLASH_GSCRAFTLIST1 = "/gslist"
+  SlashCmdList["GSCRAFTLIST"] = function()
+    CL.Toggle()
+  end
 end

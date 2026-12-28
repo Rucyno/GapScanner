@@ -18,7 +18,6 @@ Match3.lua
 Professions.lua
 CratesData.lua
 Crates.lua
-CraftChecklist.lua
 Alchemy.lua
 MarketTrends.lua
 Trends.lua
