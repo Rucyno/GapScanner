@@ -3484,8 +3484,58 @@ do
           local pr = meta and meta.priceText or ""
           if isDone then
             r.txt:SetText(string.format("|cff627a68%s x%d (%s)|r", nm, vq, pr))
+            r.craftBtn:Hide()
           else
             r.txt:SetText(string.format("|cffe8f2ff%s|r |cff38e59bx%d|r |cff8aa0b8(%s)|r", nm, vq, pr))
+            r.txt:ClearAllPoints()
+            r.txt:SetPoint("LEFT", r.cb, "RIGHT", 2, 0)
+            r.txt:SetPoint("RIGHT", r.craftBtn, "LEFT", -4, 0)
+            r.craftBtn.label:SetText("Купить")
+            r.craftBtn:SetBackdropColor(0.10, 0.34, 0.48, 0.95)
+            r.craftBtn:Show()
+            local capVid, capQty, capNm = vid, vq, nm
+            r.craftBtn:SetScript("OnClick", function()
+              if not (MerchantFrame and MerchantFrame:IsShown()) then
+                print("|cffffd166[GapScanner]|r Открой окно торговца алхимией (NPC) и нажми «Купить»!")
+                return
+              end
+              local num = GetMerchantNumItems and GetMerchantNumItems() or 0
+              local foundIdx = nil
+              for i = 1, num do
+                local mid = GetMerchantItemID and GetMerchantItemID(i)
+                if not mid and GetMerchantItemLink then
+                  local lnk = GetMerchantItemLink(i)
+                  if lnk then mid = tonumber(lnk:match("item:(%d+)")) end
+                end
+                if mid == capVid then
+                  foundIdx = i
+                  break
+                end
+              end
+              if not foundIdx then
+                print("|cffff6666[GapScanner]|r У этого торговца нет: " .. capNm)
+                return
+              end
+              local have = H.GetItemCountSafe(capVid)
+              local need = math.max(0, capQty - have)
+              if need <= 0 then
+                EnsureDB().vialsDone[capVid] = true
+                CL.Refresh()
+                print("|cff38e59b[GapScanner]|r " .. capNm .. " уже есть в сумках (" .. tostring(have) .. " шт) — отмечено!")
+                return
+              end
+              local maxStack = (GetMerchantItemMaxStack and GetMerchantItemMaxStack(foundIdx)) or 20
+              if maxStack < 1 then maxStack = 20 end
+              local rem = need
+              while rem > 0 do
+                local chunk = math.min(rem, maxStack)
+                BuyMerchantItem(foundIdx, chunk)
+                rem = rem - chunk
+              end
+              EnsureDB().vialsDone[capVid] = true
+              CL.Refresh()
+              print(string.format("|cff38e59b[GapScanner]|r Куплено у NPC: %s x%d!", capNm, need))
+            end)
           end
           local capVid = vid
           r.cb:SetScript("OnClick", function(self)
@@ -3518,6 +3568,8 @@ do
         r.txt:ClearAllPoints()
         r.txt:SetPoint("LEFT", r.cb, "RIGHT", 2, 0)
         r.txt:SetPoint("RIGHT", r.craftBtn, "LEFT", -4, 0)
+        r.craftBtn.label:SetText("Варить")
+        r.craftBtn:SetBackdropColor(0.08, 0.42, 0.24, 0.95)
         r.craftBtn:Show()
         local capItem = it
         r.craftBtn:SetScript("OnClick", function()
