@@ -3265,24 +3265,13 @@ do
     footerFrame:SetPoint("BOTTOMRIGHT", -6, 4)
     footerFrame:SetHeight(22)
 
-    local clearDoneBtn = CreateMiniBtn(footerFrame, 140, 20, "Убрать готовое", 0.12, 0.28, 0.20)
+    local clearDoneBtn = CreateMiniBtn(footerFrame, 96, 20, "По рюкзаку", 0.08, 0.42, 0.30)
     clearDoneBtn:SetPoint("LEFT", 0, 0)
     clearDoneBtn:SetScript("OnClick", function()
-      local d = EnsureDB()
-      local kept = {}
-      for _, it in ipairs(d.items) do
-        if not it.done then table.insert(kept, it) end
-      end
-      d.items = kept
-      if #kept == 0 then
-        wipe(d.vialsDone)
-        wipe(d.herbsDone)
-      end
-      CL.Refresh()
-      if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
+      CL.RebuildFromBags()
     end)
 
-    local clearAllBtn = CreateMiniBtn(footerFrame, 100, 20, "Очистить всё", 0.32, 0.14, 0.16)
+    local clearAllBtn = CreateMiniBtn(footerFrame, 92, 20, "Очистить всё", 0.32, 0.14, 0.16)
     clearAllBtn:SetPoint("RIGHT", -16, 0)
     clearAllBtn:SetScript("OnClick", function()
       local d = EnsureDB()
@@ -3667,14 +3656,65 @@ do
     end
   end
 
+  -- Пересобирает чек-лист СТРОГО по тем рецептам, на которые у игрока уже лежат травы в рюкзаке!
+  function CL.RebuildFromBags()
+    local d = EnsureDB()
+    local recipes = H.GetActiveRecipes()
+    local found = {}
+    for _, rec in ipairs(recipes) do
+      if (not rec.hasCD) and rec.cat ~= "transmute" and rec.reagents and #rec.reagents > 0 then
+        local maxByHerbs = 999999
+        local hasNonVendor = false
+        for _, rg in ipairs(rec.reagents) do
+          local per = math.max(1, math.floor(rg.qty or 1))
+          if VENDOR_ITEMS[rg.id] == nil then
+            hasNonVendor = true
+            local have = H.GetItemCountSafe(rg.id)
+            local canMake = math.floor(have / per)
+            if canMake < maxByHerbs then maxByHerbs = canMake end
+          end
+        end
+        if hasNonVendor and maxByHerbs >= 5 and maxByHerbs < 999999 then
+          local vials = {}
+          for _, rg in ipairs(rec.reagents) do
+            if VENDOR_ITEMS[rg.id] ~= nil then
+              local per = math.max(1, math.floor(rg.qty or 1))
+              vials[rg.id] = (vials[rg.id] or 0) + (per * maxByHerbs)
+            end
+          end
+          table.insert(found, {
+            recipeID = rec.recipeID,
+            name = rec.outName or rec.name,
+            qty = maxByHerbs,
+            done = false,
+            vials = vials,
+            herbs = {},
+          })
+        end
+      end
+    end
+    table.sort(found, function(a, b) return a.qty > b.qty end)
+    d.items = found
+    wipe(d.vialsDone)
+    wipe(d.herbsDone)
+    CL.Show()
+    CL.Refresh()
+    if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
+    print(string.format("|cff38e59b[GapScanner]|r Чек-лист пересобран по рюкзаку: найдено %d рецептов — просто жми «Варить»!", #found))
+  end
+
   -- Авто-открытие чек-листа после /reload и автообновление при изменении рюкзака
   local bootF = CreateFrame("Frame")
   bootF:RegisterEvent("PLAYER_ENTERING_WORLD")
   bootF:RegisterEvent("BAG_UPDATE_DELAYED")
   bootF:SetScript("OnEvent", function(_, ev)
     if ev == "PLAYER_ENTERING_WORLD" then
-      C_Timer.After(1.2, function()
-        if CL.GetPendingCount() > 0 then
+      C_Timer.After(1.5, function()
+        local d = EnsureDB()
+        if not d.autoBagSync28 then
+          d.autoBagSync28 = true
+          CL.RebuildFromBags()
+        elseif CL.GetPendingCount() > 0 then
           CL.Show()
         end
       end)
