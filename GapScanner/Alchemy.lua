@@ -3096,10 +3096,24 @@ do
       herbsDone = {},
       collapsed = false,
     }
-    GapScannerDB.craftChecklist.items = GapScannerDB.craftChecklist.items or {}
-    GapScannerDB.craftChecklist.vialsDone = GapScannerDB.craftChecklist.vialsDone or {}
-    GapScannerDB.craftChecklist.herbsDone = GapScannerDB.craftChecklist.herbsDone or {}
-    return GapScannerDB.craftChecklist
+    local d = GapScannerDB.craftChecklist
+    d.items = d.items or {}
+    d.vialsDone = d.vialsDone or {}
+    d.herbsDone = d.herbsDone or {}
+    -- Одноразовая предзагрузка сегодняшнего списка крафта (28.12), если список пуст
+    if (not d.seededMorning28) and #d.items == 0 then
+      d.seededMorning28 = true
+      d.items = {
+        { recipeID = 11472, name = "Сильный эликсир стойкости", qty = 60, done = false, vials = { [8925] = 60 }, herbs = { [8838] = { name = "Солнечник", qty = 180 } } },
+        { recipeID = 249274, name = "Изумрудная краска", qty = 60, done = false, vials = { [8925] = 60 }, herbs = { [249274] = { name = "Змеелоза", qty = 120 } } },
+        { recipeID = 250376, name = "Малый эликсир крови волшебника", qty = 60, done = false, vials = { [3371] = 60 }, herbs = { [3356] = { name = "Королевская кровь", qty = 180 } } },
+        { recipeID = 3450, name = "Малый эликсир стойкости", qty = 60, done = false, vials = { [3372] = 60 }, herbs = { [3355] = { name = "Дикий сталецвет", qty = 60 }, [3821] = { name = "Златошип", qty = 60 } } },
+        { recipeID = 7836, name = "Масло черноротика", qty = 60, done = false, vials = { [3371] = 60 }, herbs = { [6358] = { name = "Масляный черноротик", qty = 120 } } },
+        { recipeID = 7257, name = "Зелье защиты от темной магии", qty = 20, done = false, vials = { [3372] = 20 }, herbs = { [3369] = { name = "Могильный мох", qty = 20 }, [3356] = { name = "Королевская кровь", qty = 20 } } },
+        { recipeID = 1263005, name = "Бродильный аппарат", qty = 20, done = false, vials = { [3372] = 20 }, herbs = { [3356] = { name = "Королевская кровь", qty = 20 }, [2452] = { name = "Скорополох", qty = 20 } } },
+      }
+    end
+    return d
   end
 
   local function CreateMiniBtn(parent, w, h, text, r, g, b)
@@ -3166,10 +3180,19 @@ do
     isCollapsed = db.collapsed and true or false
 
     clFrame = CreateFrame("Frame", "GapScannerCraftChecklistFrame", UIParent, "BackdropTemplate")
-    clFrame:SetSize(316, 360)
+    local initW = (db.size and db.size.w) or 320
+    local initH = (db.size and db.size.h) or 380
+    clFrame:SetSize(initW, initH)
     clFrame:SetFrameStrata("DIALOG")
     clFrame:SetFrameLevel(40)
     clFrame:SetMovable(true)
+    clFrame:SetResizable(true)
+    if clFrame.SetResizeBounds then
+      clFrame:SetResizeBounds(240, 140, 560, 720)
+    elseif clFrame.SetMinResize then
+      clFrame:SetMinResize(240, 140)
+      clFrame:SetMaxResize(560, 720)
+    end
     clFrame:EnableMouse(true)
     clFrame:SetClampedToScreen(true)
     clFrame:SetBackdrop(BACKDROP_MAIN)
@@ -3248,8 +3271,8 @@ do
       if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
     end)
 
-    local clearAllBtn = CreateMiniBtn(footerFrame, 114, 20, "Очистить всё", 0.32, 0.14, 0.16)
-    clearAllBtn:SetPoint("RIGHT", 0, 0)
+    local clearAllBtn = CreateMiniBtn(footerFrame, 100, 20, "Очистить всё", 0.32, 0.14, 0.16)
+    clearAllBtn:SetPoint("RIGHT", -16, 0)
     clearAllBtn:SetScript("OnClick", function()
       local d = EnsureDB()
       wipe(d.items)
@@ -3257,6 +3280,30 @@ do
       wipe(d.herbsDone)
       CL.Refresh()
       if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
+    end)
+
+    -- Уголок для растягивания/сжатия окна мышкой
+    local resizeGrip = CreateFrame("Button", nil, clFrame)
+    resizeGrip:SetSize(16, 16)
+    resizeGrip:SetPoint("BOTTOMRIGHT", -2, 2)
+    resizeGrip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+    resizeGrip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+    resizeGrip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+    resizeGrip:SetScript("OnMouseDown", function(_, btn)
+      if btn == "LeftButton" and not isCollapsed then
+        clFrame:StartSizing("BOTTOMRIGHT")
+      end
+    end)
+    resizeGrip:SetScript("OnMouseUp", function()
+      clFrame:StopMovingOrSizing()
+      local w, h = math.floor((clFrame:GetWidth() or 320) + 0.5), math.floor((clFrame:GetHeight() or 380) + 0.5)
+      EnsureDB().size = { w = w, h = h }
+      if scrollChild then scrollChild:SetWidth(math.max(180, w - 38)) end
+    end)
+    clFrame:SetScript("OnSizeChanged", function(_, w)
+      if scrollChild and w then
+        scrollChild:SetWidth(math.max(180, math.floor(w - 38)))
+      end
     end)
 
     clFrame:Hide()
@@ -3474,8 +3521,12 @@ do
 
     local contentH = math.max(60, -y + 6)
     scrollChild:SetHeight(contentH)
-    local winH = math.min(460, math.max(160, contentH + 68))
-    f:SetHeight(winH)
+    if not (d.size and d.size.h) then
+      local winH = math.min(460, math.max(160, contentH + 68))
+      f:SetHeight(winH)
+    else
+      f:SetHeight(d.size.h)
+    end
   end
 
   function CL.Show()
@@ -3493,6 +3544,18 @@ do
       f:Show()
     end
   end
+
+  -- Авто-открытие чек-листа после /reload, если в нём есть незавершённые пункты
+  local bootF = CreateFrame("Frame")
+  bootF:RegisterEvent("PLAYER_ENTERING_WORLD")
+  bootF:SetScript("OnEvent", function(self)
+    self:UnregisterAllEvents()
+    C_Timer.After(1.2, function()
+      if CL.GetPendingCount() > 0 then
+        CL.Show()
+      end
+    end)
+  end)
 
   SLASH_GSCRAFTLIST1 = "/gslist"
   SlashCmdList["GSCRAFTLIST"] = function()
