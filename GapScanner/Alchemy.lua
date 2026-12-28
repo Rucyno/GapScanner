@@ -3579,17 +3579,17 @@ do
             local valid = false
             if rid and C_TradeSkillUI.GetRecipeInfo then
               local okI, info = pcall(C_TradeSkillUI.GetRecipeInfo, rid)
-              if okI and info and info.learned and info.name == capItem.name then
+              if okI and info and info.learned then
                 valid = true
               end
             end
             if (not valid) and C_TradeSkillUI.GetAllRecipeIDs and C_TradeSkillUI.GetRecipeInfo then
               local okA, allIds = pcall(C_TradeSkillUI.GetAllRecipeIDs)
               if okA and type(allIds) == "table" then
-                local want = string.lower(capItem.name or "")
+                local want = string.lower(capItem.name or ""):gsub("^рецепт:%s*", "")
                 for _, id in ipairs(allIds) do
                   local okI, info = pcall(C_TradeSkillUI.GetRecipeInfo, id)
-                  if okI and info and info.learned and info.name and string.lower(info.name) == want then
+                  if okI and info and info.learned and info.name and string.lower(info.name):gsub("^рецепт:%s*", "") == want then
                     rid = id
                     capItem.recipeID = id
                     valid = true
