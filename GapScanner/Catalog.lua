@@ -563,7 +563,7 @@ NS.Catalog.Categories = {
   },
 }
 NS.Catalog.TotalItems = 510
-NS.Catalog.BuiltAt = 1798438776
+NS.Catalog.BuiltAt = 1798439048
 -- Известные алиасы локализации почты / аукциона WoW Forever (нормализованное имя -> itemID)
 NS.Catalog.Aliases = {
   ["настой колдунства"] = 8152,

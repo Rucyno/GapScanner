@@ -3603,9 +3603,23 @@ do
               print("|cffff6666[GapScanner]|r Не найден выученный рецепт: " .. tostring(capItem.name) .. " (открой окно Алхимии).")
               return
             end
-            local ok = pcall(C_TradeSkillUI.CraftRecipe, rid, capItem.qty)
+            local maxAvail = capItem.qty or 1
+            if C_TradeSkillUI.GetRecipeInfo then
+              local okI, info = pcall(C_TradeSkillUI.GetRecipeInfo, rid)
+              if okI and info and type(info.numAvailable) == "number" then
+                maxAvail = info.numAvailable
+              end
+            end
+            if maxAvail <= 0 then
+              print("|cffff6666[GapScanner]|r Не хватает травы или колб в сумках для: " .. tostring(capItem.name) .. "!")
+              return
+            end
+            local cnt = math.max(1, math.min(capItem.qty or 1, maxAvail))
+            local ok, err = pcall(C_TradeSkillUI.CraftRecipe, rid, cnt)
             if ok then
-              print("|cff38e59b[GapScanner]|r Варю: " .. tostring(capItem.name) .. " x" .. tostring(capItem.qty) .. "!")
+              print("|cff38e59b[GapScanner]|r Варю: " .. tostring(capItem.name) .. " x" .. tostring(cnt) .. "!")
+            else
+              print("|cffff6666[GapScanner]|r Ошибка крафта: " .. tostring(err))
             end
           end
           if not H.IsAlchemyOpen() and C_TradeSkillUI.OpenTradeSkill then
