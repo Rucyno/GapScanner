@@ -3723,20 +3723,62 @@ do
     elseif ev == "UNIT_SPELLCAST_SUCCEEDED" and spellID then
       local d = EnsureDB()
       local changed = false
-      for _, it in ipairs(d.items) do
+      for i = #d.items, 1, -1 do
+        local it = d.items[i]
         if (not it.done) and it.recipeID == spellID then
           it.crafted = (it.crafted or 0) + 1
           if it.crafted >= (it.qty or 1) then
-            it.done = true
+            table.remove(d.items, i)
           end
           changed = true
         end
       end
       if changed then
+        if #d.items == 0 then
+          wipe(d.vialsDone)
+          wipe(d.herbsDone)
+        end
         if clFrame and clFrame:IsShown() then CL.Refresh() end
         if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
       end
     elseif ev == "BAG_UPDATE_DELAYED" then
+      -- Авто-очистка: если травы в рюкзаке на рецепт закончились (0 можно сварить) и он был из рюкзака — убираем его сам!
+      local d = EnsureDB()
+      if #d.items > 0 then
+        local recs = H.GetActiveRecipes()
+        local byId = {}
+        for _, r in ipairs(recs) do byId[r.recipeID] = r end
+        local removed = false
+        for i = #d.items, 1, -1 do
+          local it = d.items[i]
+          local rec = byId[it.recipeID]
+          local hasHerbsToBuy = (type(it.herbs) == "table" and next(it.herbs) ~= nil)
+          if it.done then
+            table.remove(d.items, i)
+            removed = true
+          elseif (not hasHerbsToBuy) and rec and rec.reagents then
+            local canMake = 999999
+            local hasNonVendor = false
+            for _, rg in ipairs(rec.reagents) do
+              if VENDOR_ITEMS[rg.id] == nil then
+                hasNonVendor = true
+                local per = math.max(1, math.floor(rg.qty or 1))
+                local c = math.floor(H.GetItemCountSafe(rg.id) / per)
+                if c < canMake then canMake = c end
+              end
+            end
+            if hasNonVendor and canMake <= 0 then
+              table.remove(d.items, i)
+              removed = true
+            end
+          end
+        end
+        if removed and #d.items == 0 then
+          wipe(d.vialsDone)
+          wipe(d.herbsDone)
+        end
+        if removed and Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
+      end
       if clFrame and clFrame:IsShown() then
         CL.Refresh()
       end
