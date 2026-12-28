@@ -3574,17 +3574,44 @@ do
         local capItem = it
         r.craftBtn:SetScript("OnClick", function()
           if not (C_TradeSkillUI and C_TradeSkillUI.CraftRecipe) then return end
-          if not H.IsAlchemyOpen() and C_TradeSkillUI.OpenTradeSkill then
-            pcall(C_TradeSkillUI.OpenTradeSkill, 171)
-            C_Timer.After(0.35, function()
-              pcall(C_TradeSkillUI.CraftRecipe, capItem.recipeID, capItem.qty)
-            end)
-            print("|cff00e5ff[GapScanner]|r Открываю Алхимию и запускаю крафт: " .. tostring(capItem.name) .. " x" .. tostring(capItem.qty) .. " (если не пошло — жми «Варить» ещё раз).")
-          else
-            local ok = pcall(C_TradeSkillUI.CraftRecipe, capItem.recipeID, capItem.qty)
+          local function ResolveAndCraft()
+            local rid = capItem.recipeID
+            local valid = false
+            if rid and C_TradeSkillUI.GetRecipeInfo then
+              local okI, info = pcall(C_TradeSkillUI.GetRecipeInfo, rid)
+              if okI and info and info.learned and info.name == capItem.name then
+                valid = true
+              end
+            end
+            if (not valid) and C_TradeSkillUI.GetAllRecipeIDs and C_TradeSkillUI.GetRecipeInfo then
+              local okA, allIds = pcall(C_TradeSkillUI.GetAllRecipeIDs)
+              if okA and type(allIds) == "table" then
+                local want = string.lower(capItem.name or "")
+                for _, id in ipairs(allIds) do
+                  local okI, info = pcall(C_TradeSkillUI.GetRecipeInfo, id)
+                  if okI and info and info.learned and info.name and string.lower(info.name) == want then
+                    rid = id
+                    capItem.recipeID = id
+                    valid = true
+                    break
+                  end
+                end
+              end
+            end
+            if not valid then
+              print("|cffff6666[GapScanner]|r Не найден выученный рецепт: " .. tostring(capItem.name) .. " (открой окно Алхимии).")
+              return
+            end
+            local ok = pcall(C_TradeSkillUI.CraftRecipe, rid, capItem.qty)
             if ok then
               print("|cff38e59b[GapScanner]|r Варю: " .. tostring(capItem.name) .. " x" .. tostring(capItem.qty) .. "!")
             end
+          end
+          if not H.IsAlchemyOpen() and C_TradeSkillUI.OpenTradeSkill then
+            pcall(C_TradeSkillUI.OpenTradeSkill, 171)
+            print("|cff00e5ff[GapScanner]|r Открываю Алхимию — нажми «Варить» ещё раз!")
+          else
+            ResolveAndCraft()
           end
         end)
       end
