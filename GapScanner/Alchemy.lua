@@ -1860,9 +1860,10 @@ function Alchemy.Refresh()
     local passProfit = (not aState.onlyProfit) or (ev.displayProfit ~= nil and ev.displayProfit > 0)
     local passRoi = (not aState.minRoi20) or (ev.roiPct ~= nil and ev.roiPct >= 20)
     local passMin3g = (not aState.minProfit3g) or (ev.displayProfit ~= nil and ev.displayProfit >= 30000)
+    local passCd = (aState.catFilter == "transmute") or not ((rec.cat == "transmute" or rec.hasCD) and ev.cdRem and ev.cdRem > 0)
     local passBags = (not aState.onlyWithBags) or ev.hasAnyNonVendorInBag
 
-    if passCat and passProfit and passRoi and passMin3g and passBags then
+    if passCat and passProfit and passRoi and passMin3g and passCd and passBags then
       table.insert(evaluated, ev)
       if ev.allLive then liveCount = liveCount + 1 end
       if ev.displayProfit ~= nil and ev.displayProfit > 0 then
@@ -2434,7 +2435,7 @@ function Alchemy.Build(parent, hostCallbacks)
     else
       local added = 0
       for _, ev in ipairs(aState.visibleRecipes or {}) do
-        if ev.displayProfit and ev.displayProfit > 0 then
+        if ev.displayProfit and ev.displayProfit > 0 and not (ev.cdRem and ev.cdRem > 0) then
           PushEval(ev)
           added = added + 1
         end
