@@ -3564,7 +3564,8 @@ do
         r.txt:SetText(string.format("|cff627a68%s x%d  [готово]|r", it.name, it.qty))
         r.craftBtn:Hide()
       else
-        r.txt:SetText(string.format("|cffffffff%s|r |cffffd166x%d|r", it.name, it.qty))
+        local donePart = (it.crafted and it.crafted > 0) and string.format(" |cff38e59b(%d/%d)|r", it.crafted, it.qty) or string.format(" |cffffd166x%d|r", it.qty)
+        r.txt:SetText(string.format("|cffffffff%s|r%s", it.name, donePart))
         r.txt:ClearAllPoints()
         r.txt:SetPoint("LEFT", r.cb, "RIGHT", 2, 0)
         r.txt:SetPoint("RIGHT", r.craftBtn, "LEFT", -4, 0)
@@ -3703,11 +3704,12 @@ do
     print(string.format("|cff38e59b[GapScanner]|r Чек-лист пересобран по рюкзаку: найдено %d рецептов — просто жми «Варить»!", #found))
   end
 
-  -- Авто-открытие чек-листа после /reload и автообновление при изменении рюкзака
+  -- Авто-открытие чек-листа после /reload, автообновление рюкзака и авто-зачёт каждого скрафченного зелья!
   local bootF = CreateFrame("Frame")
   bootF:RegisterEvent("PLAYER_ENTERING_WORLD")
   bootF:RegisterEvent("BAG_UPDATE_DELAYED")
-  bootF:SetScript("OnEvent", function(_, ev)
+  bootF:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
+  bootF:SetScript("OnEvent", function(_, ev, _, _, spellID)
     if ev == "PLAYER_ENTERING_WORLD" then
       C_Timer.After(1.5, function()
         local d = EnsureDB()
@@ -3718,6 +3720,22 @@ do
           CL.Show()
         end
       end)
+    elseif ev == "UNIT_SPELLCAST_SUCCEEDED" and spellID then
+      local d = EnsureDB()
+      local changed = false
+      for _, it in ipairs(d.items) do
+        if (not it.done) and it.recipeID == spellID then
+          it.crafted = (it.crafted or 0) + 1
+          if it.crafted >= (it.qty or 1) then
+            it.done = true
+          end
+          changed = true
+        end
+      end
+      if changed then
+        if clFrame and clFrame:IsShown() then CL.Refresh() end
+        if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
+      end
     elseif ev == "BAG_UPDATE_DELAYED" then
       if clFrame and clFrame:IsShown() then
         CL.Refresh()
