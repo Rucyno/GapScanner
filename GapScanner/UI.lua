@@ -5077,7 +5077,7 @@ function H.RestoreBlizzardAH()
   end
 end
 
--- Прижимаем кнопку GapScanner как аккуратную нижнюю закладку оригинального аукциона (справа от Купить/Продать/Аукционы/Scan prices)
+-- Прижимаем кнопку GapScanner к правому нижнему углу оригинального аукциона (чтобы не накладываться на вкладки слева)
 function H.AnchorToggleTabToAH()
   if not toggleBtn then return end
   if state.ahHiddenByGS then return end
@@ -5086,36 +5086,7 @@ function H.AnchorToggleTabToAH()
     toggleBtn:SetFrameStrata("HIGH")
     toggleBtn:SetFrameLevel((AuctionHouseFrame:GetFrameLevel() or 10) + 20)
     toggleBtn:ClearAllPoints()
-    local ahLeft = AuctionHouseFrame:GetLeft()
-    local ahBottom = AuctionHouseFrame:GetBottom()
-    local maxRight = nil
-
-    if ahLeft and ahBottom then
-      -- 1. Стандартные вкладки AuctionHouseFrame.Tabs (Купить / Продать / Аукционы)
-      if type(AuctionHouseFrame.Tabs) == "table" then
-        for _, tab in ipairs(AuctionHouseFrame.Tabs) do
-          if tab and tab ~= toggleBtn and tab.IsShown and tab:IsShown() then
-            local r = tab:GetRight()
-            if r and ((not maxRight) or r > maxRight) then maxRight = r end
-          end
-        end
-      end
-      -- 2. Вкладки других аддонов внизу окна (Scan prices / Auctionator и т.п.)
-      local children = { AuctionHouseFrame:GetChildren() }
-      for _, ch in ipairs(children) do
-        if ch and ch ~= toggleBtn and ch.IsShown and ch:IsShown() then
-          local top = ch:GetTop()
-          local bot = ch:GetBottom()
-          local r = ch:GetRight()
-          local l = ch:GetLeft()
-          if top and bot and r and l and (top <= ahBottom + 24) and (bot >= ahBottom - 60) and ((r - l) <= 240) then
-            if (not maxRight) or r > maxRight then maxRight = r end
-          end
-        end
-      end
-    end
-    local xOff = (maxRight and ahLeft) and math.floor(maxRight - ahLeft + 4 + 0.5) or 340
-    toggleBtn:SetPoint("TOPLEFT", AuctionHouseFrame, "BOTTOMLEFT", xOff, 2)
+    toggleBtn:SetPoint("TOPRIGHT", AuctionHouseFrame, "BOTTOMRIGHT", -10, 2)
     toggleBtn:Show()
     H.UpdateToggleTabVisual()
   else

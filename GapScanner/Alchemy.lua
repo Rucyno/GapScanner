@@ -288,7 +288,9 @@ local FALLBACK_RECIPES = {
 local aState = {
   host = nil,
   catFilter = "all",     -- "all" | "transmute" | "potion" | "elixir" | "flask" | "other"
-  qty = 1,               -- целевое кол-во крафтов
+  qty = 20,              -- целевое кол-во крафтов (в ручном режиме)
+  autoQty = true,        -- умный подбор целого стака (20/40/60) по спросу и стакану
+  minRoi20 = true,       -- фильтр чистой маржи >= 20%
   deductBags = false,    -- вычитать собранные ресурсы из сумок при подсчёте затрат
   onlyProfit = false,    -- показывать только прибыльные рецепты (профит > 0)
   onlyWithBags = false,  -- показывать только рецепты, где в сумках уже есть хоть какие-то реагенты
@@ -481,6 +483,12 @@ function H.LoadSettings()
   if type(GapScannerDB.alchemyQty) == "number" and GapScannerDB.alchemyQty >= 1 then
     aState.qty = math.min(200, math.floor(GapScannerDB.alchemyQty))
   end
+  if GapScannerDB.alchemyAutoQty ~= nil then
+    aState.autoQty = GapScannerDB.alchemyAutoQty and true or false
+  end
+  if GapScannerDB.alchemyMinRoi20 ~= nil then
+    aState.minRoi20 = GapScannerDB.alchemyMinRoi20 and true or false
+  end
   if GapScannerDB.alchemyDeductBags ~= nil then
     aState.deductBags = GapScannerDB.alchemyDeductBags and true or false
   end
@@ -510,6 +518,8 @@ end
 function H.SaveSettings()
   if not GapScannerDB then return end
   GapScannerDB.alchemyQty = aState.qty
+  GapScannerDB.alchemyAutoQty = aState.autoQty
+  GapScannerDB.alchemyMinRoi20 = aState.minRoi20
   GapScannerDB.alchemyDeductBags = aState.deductBags
   GapScannerDB.alchemyOnlyProfit = aState.onlyProfit
   GapScannerDB.alchemyOnlyWithBags = aState.onlyWithBags
@@ -760,8 +770,17 @@ function H.CalcBookCost(itemID, needQty)
 end
 
 -- Оценивает один рецепт и КАЖДЫЙ его реагент (включая спрос spd/rate реагентов!)
+function H.PickAutoQty(rec)
+  if rec.hasCD or rec.cat == "transmute" then return 1 end
+  local outCat = H.GetCatalogInfo(rec.outId)
+  local spd = (outCat and outCat.spd) or 0
+  local outQty = math.max(1, math.floor(rec.outQty or 1))
+  local wantUnits = (spd >= 2500) and 60 or ((spd >= 1000) and 40 or 20)
+  return math.max(1, math.ceil(wantUnits / outQty))
+end
+
 function H.EvaluateRecipe(rec)
-  local targetQty = math.max(1, aState.qty or 1)
+  local targetQty = aState.autoQty and H.PickAutoQty(rec) or math.max(1, aState.qty or 1)
   local deduct = aState.deductBags and true or false
 
   local evalReags = {}
@@ -1764,19 +1783,28 @@ function H.UpdateTopControlsVisual()
       cb:SetBaseColor(0.10, 0.14, 0.20)
     end
   end
+  if aRefs.autoQtyBtn then
+    if aState.autoQty then
+      aRefs.autoQtyBtn:SetBaseColor(0.08, 0.48, 0.36)
+    else
+      aRefs.autoQtyBtn:SetBaseColor(0.10, 0.14, 0.20)
+    end
+  end
   for qv, qb in pairs(aState.qtyBtns) do
-    if aState.qty == qv then
+    if (not aState.autoQty) and aState.qty == qv then
       qb:SetBaseColor(0.08, 0.42, 0.36)
     else
       qb:SetBaseColor(0.10, 0.14, 0.20)
     end
   end
   if aRefs.qtyInput and not aRefs.qtyInput:HasFocus() then
-    aRefs.qtyInput:SetText(tostring(aState.qty))
+    aRefs.qtyInput:SetText(aState.autoQty and "Авто" or tostring(aState.qty))
   end
   if aRefs.deductCb then aRefs.deductCb:SetChecked(aState.deductBags) end
   if aRefs.profitCb then aRefs.profitCb:SetChecked(aState.onlyProfit) end
+  if aRefs.roi20Cb then aRefs.roi20Cb:SetChecked(aState.minRoi20) end
   if aRefs.bagsCb then aRefs.bagsCb:SetChecked(aState.onlyWithBags) end
+  if Alchemy.UpdateChecklistBtn then Alchemy.UpdateChecklistBtn() end
   if aRefs.top10Btn then
     if aState.top10Only then
       aRefs.top10Btn:SetBaseColor(0.56, 0.38, 0.06)
@@ -1824,9 +1852,10 @@ function Alchemy.Refresh()
 
     local passCat = (aState.catFilter == "all" or rec.cat == aState.catFilter)
     local passProfit = (not aState.onlyProfit) or (ev.displayProfit ~= nil and ev.displayProfit > 0)
+    local passRoi = (not aState.minRoi20) or (ev.roiPct ~= nil and ev.roiPct >= 20)
     local passBags = (not aState.onlyWithBags) or ev.hasAnyNonVendorInBag
 
-    if passCat and passProfit and passBags then
+    if passCat and passProfit and passRoi and passBags then
       table.insert(evaluated, ev)
       if ev.allLive then liveCount = liveCount + 1 end
       if ev.displayProfit ~= nil and ev.displayProfit > 0 then
@@ -2222,14 +2251,27 @@ function Alchemy.Build(parent, hostCallbacks)
   qLbl:SetPoint("LEFT", 0, 0)
   qLbl:SetText("Партия:")
 
-  local qx = 52
-  for _, qv in ipairs({ 1, 10, 20, 40 }) do
-    local qb = H.CreateBtn(topBar2, 34, 20, "x" .. qv, 0.10, 0.14, 0.20)
+  local qx = 48
+  local autoBtn = H.CreateBtn(topBar2, 42, 20, "Авто", 0.08, 0.48, 0.36)
+  autoBtn:SetPoint("LEFT", topBar2, "LEFT", qx, 0)
+  qx = qx + 45
+  autoBtn:SetScript("OnClick", function()
+    H.CancelBuy(true)
+    aState.autoQty = true
+    H.SaveSettings()
+    Alchemy.Refresh()
+    H.SetMsg("Режим Авто: сам ставит 60/40/20 шт по дневному спросу (1 шт для КД).", 0.35, 0.95, 0.70)
+  end)
+  aRefs.autoQtyBtn = autoBtn
+
+  for _, qv in ipairs({ 1, 20, 40, 60 }) do
+    local qb = H.CreateBtn(topBar2, 32, 20, "x" .. qv, 0.10, 0.14, 0.20)
     qb:SetPoint("LEFT", topBar2, "LEFT", qx, 0)
-    qx = qx + 38
+    qx = qx + 35
     local qVal = qv
     qb:SetScript("OnClick", function()
       H.CancelBuy(true)
+      aState.autoQty = false
       aState.qty = qVal
       H.SaveSettings()
       Alchemy.Refresh()
@@ -2239,7 +2281,7 @@ function Alchemy.Build(parent, hostCallbacks)
 
   local qtyInp = CreateFrame("EditBox", nil, topBar2, "BackdropTemplate")
   qtyInp:SetPoint("LEFT", topBar2, "LEFT", qx + 2, 0)
-  qtyInp:SetSize(40, 20)
+  qtyInp:SetSize(38, 20)
   qtyInp:SetAutoFocus(false)
   qtyInp:SetFontObject(GameFontHighlightSmall)
   qtyInp:SetJustifyH("CENTER")
@@ -2247,26 +2289,27 @@ function Alchemy.Build(parent, hostCallbacks)
   qtyInp:SetBackdrop(BACKDROP_MAIN)
   qtyInp:SetBackdropColor(0.03, 0.05, 0.08, 1.0)
   qtyInp:SetBackdropBorderColor(0.24, 0.34, 0.46, 1.0)
-  qtyInp:SetText(tostring(aState.qty))
+  qtyInp:SetText(aState.autoQty and "Авто" or tostring(aState.qty))
   local function ApplyQtyInput(self)
     local v = tonumber(self:GetText())
     if v and v >= 1 then
       H.CancelBuy(true)
+      aState.autoQty = false
       aState.qty = math.min(200, math.floor(v))
       H.SaveSettings()
       Alchemy.Refresh()
     else
-      self:SetText(tostring(aState.qty))
+      self:SetText(aState.autoQty and "Авто" or tostring(aState.qty))
     end
   end
   qtyInp:SetScript("OnEnterPressed", function(self) self:ClearFocus() ApplyQtyInput(self) end)
-  qtyInp:SetScript("OnEscapePressed", function(self) self:ClearFocus() self:SetText(tostring(aState.qty)) end)
+  qtyInp:SetScript("OnEscapePressed", function(self) self:ClearFocus() self:SetText(aState.autoQty and "Авто" or tostring(aState.qty)) end)
   qtyInp:SetScript("OnEditFocusLost", ApplyQtyInput)
   aRefs.qtyInput = qtyInp
 
   local deductCb = CreateFrame("CheckButton", nil, topBar2, "UICheckButtonTemplate")
-  deductCb:SetSize(22, 22)
-  deductCb:SetPoint("LEFT", qtyInp, "RIGHT", 14, 0)
+  deductCb:SetSize(20, 20)
+  deductCb:SetPoint("LEFT", qtyInp, "RIGHT", 8, 0)
   deductCb:SetChecked(aState.deductBags)
   deductCb:SetScript("OnClick", function(self)
     aState.deductBags = self:GetChecked() and true or false
@@ -2275,12 +2318,26 @@ function Alchemy.Build(parent, hostCallbacks)
   end)
   aRefs.deductCb = deductCb
   local deductLbl = topBar2:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  deductLbl:SetPoint("LEFT", deductCb, "RIGHT", 2, 0)
-  deductLbl:SetText("Вычитать из сумок")
+  deductLbl:SetPoint("LEFT", deductCb, "RIGHT", 1, 0)
+  deductLbl:SetText("Из сумок")
+
+  local roi20Cb = CreateFrame("CheckButton", nil, topBar2, "UICheckButtonTemplate")
+  roi20Cb:SetSize(20, 20)
+  roi20Cb:SetPoint("LEFT", deductLbl, "RIGHT", 8, 0)
+  roi20Cb:SetChecked(aState.minRoi20)
+  roi20Cb:SetScript("OnClick", function(self)
+    aState.minRoi20 = self:GetChecked() and true or false
+    H.SaveSettings()
+    Alchemy.Refresh()
+  end)
+  aRefs.roi20Cb = roi20Cb
+  local roi20Lbl = topBar2:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  roi20Lbl:SetPoint("LEFT", roi20Cb, "RIGHT", 1, 0)
+  roi20Lbl:SetText("ROI>=20%")
 
   local profitCb = CreateFrame("CheckButton", nil, topBar2, "UICheckButtonTemplate")
-  profitCb:SetSize(22, 22)
-  profitCb:SetPoint("LEFT", deductLbl, "RIGHT", 14, 0)
+  profitCb:SetSize(20, 20)
+  profitCb:SetPoint("LEFT", roi20Lbl, "RIGHT", 8, 0)
   profitCb:SetChecked(aState.onlyProfit)
   profitCb:SetScript("OnClick", function(self)
     aState.onlyProfit = self:GetChecked() and true or false
@@ -2289,12 +2346,12 @@ function Alchemy.Build(parent, hostCallbacks)
   end)
   aRefs.profitCb = profitCb
   local profitLbl = topBar2:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  profitLbl:SetPoint("LEFT", profitCb, "RIGHT", 2, 0)
-  profitLbl:SetText("Только в плюс")
+  profitLbl:SetPoint("LEFT", profitCb, "RIGHT", 1, 0)
+  profitLbl:SetText("Плюс")
 
   local bagsCb = CreateFrame("CheckButton", nil, topBar2, "UICheckButtonTemplate")
-  bagsCb:SetSize(22, 22)
-  bagsCb:SetPoint("LEFT", profitLbl, "RIGHT", 14, 0)
+  bagsCb:SetSize(20, 20)
+  bagsCb:SetPoint("LEFT", profitLbl, "RIGHT", 6, 0)
   bagsCb:SetChecked(aState.onlyWithBags)
   bagsCb:SetScript("OnClick", function(self)
     aState.onlyWithBags = self:GetChecked() and true or false
@@ -2303,8 +2360,62 @@ function Alchemy.Build(parent, hostCallbacks)
   end)
   aRefs.bagsCb = bagsCb
   local bagsLbl = topBar2:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  bagsLbl:SetPoint("LEFT", bagsCb, "RIGHT", 2, 0)
-  bagsLbl:SetText("Есть ресурсы в сумках")
+  bagsLbl:SetPoint("LEFT", bagsCb, "RIGHT", 1, 0)
+  bagsLbl:SetText("В сумках")
+
+  -- Кнопки плавающего Чек-листа крафта (справа в topBar2)
+  local clBtn = H.CreateBtn(topBar2, 92, 20, "Чек-лист (0)", 0.12, 0.28, 0.42)
+  clBtn:SetPoint("RIGHT", topBar2, "RIGHT", 0, 0)
+  aRefs.checklistBtn = clBtn
+  clBtn:SetScript("OnClick", function()
+    if NS.CraftChecklist then NS.CraftChecklist.Toggle() end
+  end)
+
+  function Alchemy.UpdateChecklistBtn()
+    if aRefs.checklistBtn and NS.CraftChecklist then
+      local n = NS.CraftChecklist.GetPendingCount()
+      aRefs.checklistBtn:SetText(string.format("Чек-лист (%d)", n))
+      if n > 0 then
+        aRefs.checklistBtn:SetBaseColor(0.08, 0.42, 0.52)
+      else
+        aRefs.checklistBtn:SetBaseColor(0.12, 0.22, 0.34)
+      end
+    end
+  end
+
+  local addPlanBtn = H.CreateBtn(topBar2, 82, 20, "+ В план", 0.10, 0.40, 0.24)
+  addPlanBtn:SetPoint("RIGHT", clBtn, "LEFT", -4, 0)
+  addPlanBtn:SetScript("OnClick", function()
+    if not NS.CraftChecklist then return end
+    local function PushEval(ev)
+      if not ev or not ev.recipe then return end
+      local vials = {}
+      for _, rg in ipairs(ev.reagents or {}) do
+        if rg.isVendor and (rg.needQty or 0) > 0 then
+          vials[rg.id] = (vials[rg.id] or 0) + rg.needQty
+        end
+      end
+      local outTotal = (ev.targetQty or 1) * math.max(1, ev.recipe.outQty or 1)
+      NS.CraftChecklist.AddRecipe(ev.recipe.recipeID, ev.outName or ev.recipe.name, outTotal, vials)
+    end
+    if aState.selectedRecipeId and aState.evalByRecipe[aState.selectedRecipeId] then
+      PushEval(aState.evalByRecipe[aState.selectedRecipeId])
+      H.SetMsg("Добавлено в плавающий чек-лист крафта!", 0.35, 0.95, 0.65)
+    else
+      local added = 0
+      for _, ev in ipairs(aState.visibleRecipes or {}) do
+        if ev.displayProfit and ev.displayProfit > 0 then
+          PushEval(ev)
+          added = added + 1
+        end
+      end
+      if added > 0 then
+        H.SetMsg(string.format("Добавлено в чек-лист: %d плюсовых рецептов!", added), 0.35, 0.95, 0.65)
+      else
+        H.SetMsg("Выбери рецепт в таблице или просканируй цены, чтобы добавить в чек-лист.", 1.0, 0.78, 0.35)
+      end
+    end
+  end)
 
   -- ===== СВОДНАЯ ПЛАШКА =====
   local sumBg = CreateFrame("Frame", nil, parent, "BackdropTemplate")
