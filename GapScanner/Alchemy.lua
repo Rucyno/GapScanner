@@ -840,6 +840,20 @@ function H.EvaluateRecipe(rec)
     local rgSpd = rgCat and rgCat.spd or 0
     local rgRate = rgCat and rgCat.rate or 0
 
+    local flipDeal = nil
+    if (not isVendor) and rLive and aState.livePrices[rg.id] and NS.Analyzer and NS.Analyzer.AnalyzeOrderBook then
+      local fakeItem = { id = rg.id, name = rg.name, cat = "herbs", spd = rgSpd, rate = rgRate }
+      local okF, deal = pcall(NS.Analyzer.AnalyzeOrderBook, fakeItem, aState.livePrices[rg.id], {
+        minProfitCopper = 100,
+        minProfitPct = 10,
+        maxBudgetCopper = 1000000,
+        maxBuyQty = 60,
+      })
+      if okF and deal and deal.totalProfit and deal.totalProfit > 0 then
+        flipDeal = deal
+      end
+    end
+
     table.insert(evalReags, {
       id = rg.id,
       name = H.GetItemNameSafe(rg.id, rg.name),
@@ -859,6 +873,7 @@ function H.EvaluateRecipe(rec)
       usedLevels = activeLevels,
       spd = rgSpd,
       rate = rgRate,
+      flipDeal = flipDeal,
     })
   end
 
@@ -1711,6 +1726,25 @@ function H.AcquireRow(idx)
       end
       GameTooltip:AddDoubleLine("Продажа АН (чистыми -5%):", H.FormatMoneyCell(ev.netSell, ev.outLive), 0.85, 0.88, 0.92, 1.0, 0.88, 0.35)
       GameTooltip:AddDoubleLine("Честный профит:", H.FormatProfitCell(ev.marketProfit, ev.allLive), 0.85, 0.88, 0.92, 1, 1, 1)
+      local reagFlipSum = 0
+      for _, rg in ipairs(ev.reagents) do
+        if rg.flipDeal and rg.flipDeal.totalProfit then
+          reagFlipSum = reagFlipSum + rg.flipDeal.totalProfit
+        end
+      end
+      if reagFlipSum > 0 then
+        if (not ev.displayProfit) or reagFlipSum > ev.displayProfit then
+          GameTooltip:AddLine(
+            string.format("СОВЕТ: ФЛИП РЕГОВ выгоднее крафта (+%s vs %s)!", NS.FormatMoneyPlain(reagFlipSum), NS.FormatMoneyPlain(ev.displayProfit or 0)),
+            1.0, 0.78, 0.20, true
+          )
+        else
+          GameTooltip:AddLine(
+            string.format("Крафт выгоднее флипа регов (+%s vs +%s) - крафтим!", NS.FormatMoneyPlain(ev.displayProfit or 0), NS.FormatMoneyPlain(reagFlipSum)),
+            0.30, 0.95, 0.65, true
+          )
+        end
+      end
       GameTooltip:AddLine(" ")
       GameTooltip:AddLine("Состав на партию (и спрос реагентов):", 0.3, 0.95, 0.7)
       for _, rg in ipairs(ev.reagents) do
@@ -1721,6 +1755,12 @@ function H.AcquireRow(idx)
           string.format("  %dx %s %s", rg.needQty, rg.name, bagTag),
           cTxt .. sTag, 0.9, 0.9, 0.9, 1.0, 0.88, 0.4
         )
+        if rg.flipDeal then
+          GameTooltip:AddLine(
+            string.format("     -> Флип: купить %d шт, продать по %s (+%s)", rg.flipDeal.buyQty or 0, NS.FormatMoneyPlain(rg.flipDeal.sellPrice or 0), NS.FormatMoneyPlain(rg.flipDeal.totalProfit or 0)),
+            0.35, 0.88, 1.0
+          )
+        end
       end
       GameTooltip:AddLine(" ")
       GameTooltip:AddLine("ЛКМ - развернуть реагенты, скрафтить и выставить справа.", 0.6, 0.75, 0.85)
@@ -1733,6 +1773,11 @@ function H.AcquireRow(idx)
       GameTooltip:AddLine(string.format("В сумке: %d шт | Докупить: %d шт", rg.haveQty, rg.buyQty), 0.35, 0.95, 0.65)
       if rg.isVendor then
         GameTooltip:AddLine("Продаётся у торговца алхимией - не покупай на АН!", 0.25, 0.95, 0.55)
+      elseif rg.flipDeal then
+        GameTooltip:AddLine(
+          string.format("Флип травы: купить %d шт -> продать по %s (+%s)", rg.flipDeal.buyQty or 0, NS.FormatMoneyPlain(rg.flipDeal.sellPrice or 0), NS.FormatMoneyPlain(rg.flipDeal.totalProfit or 0)),
+          1.0, 0.82, 0.25, true
+        )
       else
         if rg.spd > 0 then
           GameTooltip:AddLine(string.format("Спрос реагента (Forever-EU): %d шт/день (выкуп %d%%)", rg.spd, rg.rate), 0.35, 0.92, 1.0)
