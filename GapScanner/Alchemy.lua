@@ -3401,7 +3401,7 @@ do
       return
     end
 
-    -- 1. Травы/реагенты на АХ (суммарно по невыполненным рецептам)
+    -- 1. Травы/реагенты на АХ (сразу вычитаем то, что уже лежит в рюкзаке!)
     local herbTotals = {}
     local herbList = {}
     for _, it in ipairs(d.items) do
@@ -3419,11 +3419,21 @@ do
         end
       end
     end
-    table.sort(herbList, function(a, b) return a.qty > b.qty end)
+    local needHerbs = {}
+    for _, h in ipairs(herbList) do
+      local have = H.GetItemCountSafe(h.id)
+      local rem = math.max(0, h.qty - have)
+      if rem > 0 then
+        h.rem = rem
+        h.have = have
+        table.insert(needHerbs, h)
+      end
+    end
+    table.sort(needHerbs, function(a, b) return a.rem > b.rem end)
 
-    if #herbList > 0 then
-      AddHeader("|cff66d9ffДокупить на АХ:|r")
-      for _, h in ipairs(herbList) do
+    if #needHerbs > 0 then
+      AddHeader("|cff66d9ffДокупить на АХ (минус рюкзак):|r")
+      for _, h in ipairs(needHerbs) do
         local r = AcquireRow()
         r:SetPoint("TOPLEFT", 0, y)
         r:SetPoint("RIGHT", scrollChild, "RIGHT", 0, 0)
@@ -3434,10 +3444,11 @@ do
         r.txt:Show()
         local isDone = d.herbsDone[h.id] and true or false
         r.cb:SetChecked(isDone)
+        local bagTag = (h.have > 0) and string.format(" |cff8aa0b8(есть %d)|r", h.have) or ""
         if isDone then
-          r.txt:SetText(string.format("|cff627a68%s x%d|r", h.name, h.qty))
+          r.txt:SetText(string.format("|cff627a68%s x%d|r", h.name, h.rem))
         else
-          r.txt:SetText(string.format("|cffe8f2ff%s|r |cff66d9ffx%d|r", h.name, h.qty))
+          r.txt:SetText(string.format("|cffe8f2ff%s|r |cff66d9ffx%d|r%s", h.name, h.rem, bagTag))
         end
         local capId = h.id
         r.cb:SetScript("OnClick", function(self)
@@ -3656,16 +3667,22 @@ do
     end
   end
 
-  -- Авто-открытие чек-листа после /reload, если в нём есть незавершённые пункты
+  -- Авто-открытие чек-листа после /reload и автообновление при изменении рюкзака
   local bootF = CreateFrame("Frame")
   bootF:RegisterEvent("PLAYER_ENTERING_WORLD")
-  bootF:SetScript("OnEvent", function(self)
-    self:UnregisterAllEvents()
-    C_Timer.After(1.2, function()
-      if CL.GetPendingCount() > 0 then
-        CL.Show()
+  bootF:RegisterEvent("BAG_UPDATE_DELAYED")
+  bootF:SetScript("OnEvent", function(_, ev)
+    if ev == "PLAYER_ENTERING_WORLD" then
+      C_Timer.After(1.2, function()
+        if CL.GetPendingCount() > 0 then
+          CL.Show()
+        end
+      end)
+    elseif ev == "BAG_UPDATE_DELAYED" then
+      if clFrame and clFrame:IsShown() then
+        CL.Refresh()
       end
-    end)
+    end
   end)
 
   SLASH_GSCRAFTLIST1 = "/gslist"
