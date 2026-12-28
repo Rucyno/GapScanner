@@ -3147,6 +3147,10 @@ do
       r.delBtn.fs:SetPoint("CENTER", 0, 0)
       r.delBtn.fs:SetText("|cffff6666x|r")
 
+      r.craftBtn = CreateMiniBtn(r, 52, 18, "Варить", 0.08, 0.42, 0.24)
+      r.craftBtn:SetPoint("RIGHT", r.delBtn, "LEFT", -3, 0)
+      r.craftBtn:Hide()
+
       r.txt = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
       r.txt:SetPoint("LEFT", r.cb, "RIGHT", 2, 0)
       r.txt:SetPoint("RIGHT", r.delBtn, "LEFT", -4, 0)
@@ -3169,6 +3173,13 @@ do
       r:Hide()
       r.cb:SetScript("OnClick", nil)
       r.delBtn:SetScript("OnClick", nil)
+      if r.craftBtn then
+        r.craftBtn:Hide()
+        r.craftBtn:SetScript("OnClick", nil)
+      end
+      r.txt:ClearAllPoints()
+      r.txt:SetPoint("LEFT", r.cb, "RIGHT", 2, 0)
+      r.txt:SetPoint("RIGHT", r.delBtn, "LEFT", -4, 0)
       table.insert(rowPool, r)
     end
     wipe(activeRows)
@@ -3501,8 +3512,29 @@ do
       r.cb:SetChecked(it.done and true or false)
       if it.done then
         r.txt:SetText(string.format("|cff627a68%s x%d  [готово]|r", it.name, it.qty))
+        r.craftBtn:Hide()
       else
         r.txt:SetText(string.format("|cffffffff%s|r |cffffd166x%d|r", it.name, it.qty))
+        r.txt:ClearAllPoints()
+        r.txt:SetPoint("LEFT", r.cb, "RIGHT", 2, 0)
+        r.txt:SetPoint("RIGHT", r.craftBtn, "LEFT", -4, 0)
+        r.craftBtn:Show()
+        local capItem = it
+        r.craftBtn:SetScript("OnClick", function()
+          if not (C_TradeSkillUI and C_TradeSkillUI.CraftRecipe) then return end
+          if not H.IsAlchemyOpen() and C_TradeSkillUI.OpenTradeSkill then
+            pcall(C_TradeSkillUI.OpenTradeSkill, 171)
+            C_Timer.After(0.35, function()
+              pcall(C_TradeSkillUI.CraftRecipe, capItem.recipeID, capItem.qty)
+            end)
+            print("|cff00e5ff[GapScanner]|r Открываю Алхимию и запускаю крафт: " .. tostring(capItem.name) .. " x" .. tostring(capItem.qty) .. " (если не пошло — жми «Варить» ещё раз).")
+          else
+            local ok = pcall(C_TradeSkillUI.CraftRecipe, capItem.recipeID, capItem.qty)
+            if ok then
+              print("|cff38e59b[GapScanner]|r Варю: " .. tostring(capItem.name) .. " x" .. tostring(capItem.qty) .. "!")
+            end
+          end
+        end)
       end
       local capIdx = idx
       r.cb:SetScript("OnClick", function(self)
