@@ -2452,6 +2452,52 @@ function Alchemy.Build(parent, hostCallbacks)
 
   local addPlanBtn = H.CreateBtn(topBar2, 82, 20, "+ В план", 0.10, 0.40, 0.24)
   addPlanBtn:SetPoint("RIGHT", clBtn, "LEFT", -4, 0)
+  local lockBtn = H.CreateBtn(topBar2, 74, 20, "Для лока", 0.36, 0.16, 0.46)
+  lockBtn:SetPoint("RIGHT", addPlanBtn, "LEFT", -4, 0)
+  lockBtn:SetScript("OnClick", function()
+    if not NS.CraftChecklist then return end
+    -- Лучшие алхимические слоты из Warlock_Hud (в порядке приоритета)
+    local lockTargets = {
+      { outId = 9264,   qty = 10 }, -- Эликсир силы тьмы
+      { outId = 13454,  qty = 10, fallbackOutId = 9155 }, -- Сильный чародейский (или Чародейский)
+      { outId = 250335, qty = 10 }, -- Сильный эликсир стойкости
+      { outId = 250329, qty = 10 }, -- Эликсир фаланги
+      { outId = 250337, qty = 10 }, -- Эликсир совы
+      { outId = 250336, qty = 10 }, -- Эликсир зловещей регенерации
+      { outId = 20007,  qty = 10 }, -- Эликсир крови волшебника
+      { outId = 250348, qty = 10 }, -- Эликсир кита
+      { outId = 6373,   qty = 10 }, -- Эликсир силы огня
+      { outId = 13512,  qty = 2  }, -- Склянка Великой силы
+    }
+    local recs = H.GetActiveRecipes()
+    local byOut = {}
+    for _, r in ipairs(recs) do
+      if r.outId then byOut[r.outId] = r end
+    end
+    local added = 0
+    for _, t in ipairs(lockTargets) do
+      local rec = byOut[t.outId] or (t.fallbackOutId and byOut[t.fallbackOutId])
+      if rec then
+        local vials, herbs = {}, {}
+        for _, rg in ipairs(rec.reagents or {}) do
+          local need = math.max(1, math.floor(rg.qty or 1)) * t.qty
+          if VENDOR_ITEMS[rg.id] ~= nil then
+            vials[rg.id] = (vials[rg.id] or 0) + need
+          else
+            herbs[rg.id] = { qty = need, name = H.GetItemNameSafe(rg.id, rg.name) }
+          end
+        end
+        NS.CraftChecklist.AddRecipe(rec.recipeID, rec.outName or rec.name, t.qty, vials, herbs)
+        added = added + 1
+      end
+    end
+    if added > 0 then
+      H.SetMsg(string.format("Добавлено %d рецептов химии для Чернокнижника (по 10 шт) в чек-лист!", added), 0.78, 0.55, 1.0)
+    else
+      H.SetMsg("Сначала нажми «Считать рецепты», чтобы аддон увидел твою Алхимию!", 1.0, 0.75, 0.30)
+    end
+  end)
+
   addPlanBtn:SetScript("OnClick", function()
     if not NS.CraftChecklist then return end
     local function PushEval(ev)
