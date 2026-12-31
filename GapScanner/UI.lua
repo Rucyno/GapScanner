@@ -2600,15 +2600,25 @@ function H.CancelNextInActiveQueue(kind)
     return
   end
 
-  -- Ищем первый реально отменяемый auctionID
+  -- Ищем первый реально отменяемый auctionID (пропуская те, что уже зависли в этом сеансе)
+  state.skipCancelAids = state.skipCancelAids or {}
   local chosen = nil
   for _, cand in ipairs(q) do
-    local canC = true
-    if C_AuctionHouse and C_AuctionHouse.CanCancelAuction then
-      local okC, resC = pcall(C_AuctionHouse.CanCancelAuction, cand.auctionID)
-      if okC and resC == false then canC = false end
+    if not state.skipCancelAids[cand.auctionID] then
+      local canC = true
+      if C_AuctionHouse and C_AuctionHouse.CanCancelAuction then
+        local okC, resC = pcall(C_AuctionHouse.CanCancelAuction, cand.auctionID)
+        if okC and resC == false then canC = false end
+      end
+      if canC then
+        chosen = cand
+        break
+      end
     end
-    if canC then
+  end
+  if not chosen and next(state.skipCancelAids) then
+    wipe(state.skipCancelAids)
+    for _, cand in ipairs(q) do
       chosen = cand
       break
     end
@@ -2629,13 +2639,18 @@ function H.CancelNextInActiveQueue(kind)
 
   local ok, err = pcall(C_AuctionHouse.CancelAuction, chosen.auctionID)
   if ok then
-    H.SetStatus(string.format("Снимаю (%s): %s...", tag, chosen.name), 1.0, 0.80, 0.30)
-    -- Страховочный таймер на случай, если событие AUCTION_CANCELED не пришло
+    H.SetStatus(string.format("Снимаю (%s, осталось %d): %s — кликай ещё для следующего!", tag, #q, chosen.name), 1.0, 0.80, 0.30)
     if C_Timer and C_Timer.After then
+      C_Timer.After(0.45, function()
+        H.SafeQueryOwnedAuctions(0)
+      end)
+      -- Страховочный таймер на случай, если сервер не прислал AUCTION_CANCELED
       C_Timer.After(2.0, function()
         if state.pendingCancelSeq == mySeq and state.pendingCancelAid == chosen.auctionID then
           state.pendingCancelAid = nil
           state.pendingCancelKind = nil
+          state.skipCancelAids[chosen.auctionID] = true
+          H.SetStatus(string.format("Лот %s не ответил за 2с — пропускаю, жми кнопку ещё раз!", chosen.name), 1.0, 0.60, 0.30)
           H.SafeQueryOwnedAuctions(0)
           H.UpdateActiveBatchCancelButtons()
         end
