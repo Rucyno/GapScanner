@@ -2452,52 +2452,6 @@ function Alchemy.Build(parent, hostCallbacks)
 
   local addPlanBtn = H.CreateBtn(topBar2, 82, 20, "+ В план", 0.10, 0.40, 0.24)
   addPlanBtn:SetPoint("RIGHT", clBtn, "LEFT", -4, 0)
-  local lockBtn = H.CreateBtn(topBar2, 74, 20, "Для лока", 0.36, 0.16, 0.46)
-  lockBtn:SetPoint("RIGHT", addPlanBtn, "LEFT", -4, 0)
-  lockBtn:SetScript("OnClick", function()
-    if not NS.CraftChecklist then return end
-    -- Лучшие алхимические слоты из Warlock_Hud (в порядке приоритета)
-    local lockTargets = {
-      { outId = 9264,   qty = 10 }, -- Эликсир силы тьмы
-      { outId = 13454,  qty = 10, fallbackOutId = 9155 }, -- Сильный чародейский (или Чародейский)
-      { outId = 250335, qty = 10 }, -- Сильный эликсир стойкости
-      { outId = 250329, qty = 10 }, -- Эликсир фаланги
-      { outId = 250337, qty = 10 }, -- Эликсир совы
-      { outId = 250336, qty = 10 }, -- Эликсир зловещей регенерации
-      { outId = 20007,  qty = 10 }, -- Эликсир крови волшебника
-      { outId = 250348, qty = 10 }, -- Эликсир кита
-      { outId = 6373,   qty = 10 }, -- Эликсир силы огня
-      { outId = 13512,  qty = 2  }, -- Склянка Великой силы
-    }
-    local recs = H.GetActiveRecipes()
-    local byOut = {}
-    for _, r in ipairs(recs) do
-      if r.outId then byOut[r.outId] = r end
-    end
-    local added = 0
-    for _, t in ipairs(lockTargets) do
-      local rec = byOut[t.outId] or (t.fallbackOutId and byOut[t.fallbackOutId])
-      if rec then
-        local vials, herbs = {}, {}
-        for _, rg in ipairs(rec.reagents or {}) do
-          local need = math.max(1, math.floor(rg.qty or 1)) * t.qty
-          if VENDOR_ITEMS[rg.id] ~= nil then
-            vials[rg.id] = (vials[rg.id] or 0) + need
-          else
-            herbs[rg.id] = { qty = need, name = H.GetItemNameSafe(rg.id, rg.name) }
-          end
-        end
-        NS.CraftChecklist.AddRecipe(rec.recipeID, rec.outName or rec.name, t.qty, vials, herbs)
-        added = added + 1
-      end
-    end
-    if added > 0 then
-      H.SetMsg(string.format("Добавлено %d рецептов химии для Чернокнижника (по 10 шт) в чек-лист!", added), 0.78, 0.55, 1.0)
-    else
-      H.SetMsg("Сначала нажми «Считать рецепты», чтобы аддон увидел твою Алхимию!", 1.0, 0.75, 0.30)
-    end
-  end)
-
   addPlanBtn:SetScript("OnClick", function()
     if not NS.CraftChecklist then return end
     local function PushEval(ev)
@@ -3848,5 +3802,334 @@ do
   SLASH_GSCRAFTLIST1 = "/gslist"
   SlashCmdList["GSCRAFTLIST"] = function()
     CL.Toggle()
+  end
+end
+
+
+-- ==================== ОТДЕЛЬНАЯ ВКЛАДКА «ДЛЯ ЛОКА» (химия Warlock_Hud: купить готовое или скрафтить) ====================
+do
+  local WC = {}
+  NS.WarlockChem = WC
+
+  local SLOTS = {
+    { outId = 9264,   name = "Эликсир силы тьмы",             slot = "Урон Тьмой",     source = "АХ / торговцы" },
+    { outId = 13454,  name = "Сильный чародейский эликсир",   slot = "Урон магией",    source = "АХ (рецепт #13493)" },
+    { outId = 9155,   name = "Чародейский эликсир",           slot = "Урон магией",    source = "Учитель алхимии" },
+    { outId = 6373,   name = "Эликсир силы огня",             slot = "Урон огнём",     source = "Учитель алхимии" },
+    { outId = 250335, name = "Сильный эликсир стойкости",     slot = "ХП / Стойкость", source = "Нина Стопро (Красногорье, 120 бил.)" },
+    { outId = 250329, name = "Эликсир фаланги",               slot = "Броня",          source = "Нина Стопро (Красногорье, 180 бил.)" },
+    { outId = 250337, name = "Эликсир совы",                  slot = "Инт + Дух",      source = "Нина Стопро (Красногорье, 180 бил.)" },
+    { outId = 250336, name = "Эликсир зловещей регенерации",  slot = "Реген маны/ХП",  source = "Нина Стопро (Красногорье, 180 бил.)" },
+    { outId = 20007,  name = "Эликсир крови волшебника",      slot = "Реген MP5",      source = "Племя Зандалар (Уважение)" },
+    { outId = 250348, name = "Эликсир кита",                  slot = "Вын + Дух",      source = "Нина Стопро (Красногорье, 180 бил.)" },
+    { outId = 13512,  name = "Склянка Великой силы",          slot = "Фласка +150 СПД",source = "АХ / Некроситет (рецепт #13521)", isFlask = true },
+  }
+
+  local wRoot = nil
+  local wHost = nil
+  local wQty = 10
+  local wQtyBtns = {}
+  local wMsg = nil
+  local wRows = {}
+  local wScanBtn = nil
+
+  local function SetWMsg(txt, r, g, b)
+    if wMsg then
+      wMsg:SetText(txt or "")
+      wMsg:SetTextColor(r or 0.75, g or 0.85, b or 0.95)
+    end
+  end
+
+  local function FindLearnedByOut()
+    local byOut = {}
+    for _, r in ipairs(H.GetActiveRecipes()) do
+      if r.outId then byOut[r.outId] = r end
+    end
+    return byOut
+  end
+
+  local function BuyReadyItem(itemID, qty, name)
+    if not (wHost and wHost.isAHOpen and wHost.isAHOpen()) then
+      SetWMsg("Открой аукцион у аукциониста, чтобы купить!", 1.0, 0.45, 0.45)
+      return
+    end
+    if not (C_AuctionHouse and C_AuctionHouse.StartCommoditiesPurchase) then
+      SetWMsg("Покупка недоступна в этом клиенте.", 1.0, 0.45, 0.45)
+      return
+    end
+    local ok, err = pcall(C_AuctionHouse.StartCommoditiesPurchase, itemID, qty)
+    if ok then
+      SetWMsg(string.format("Покупаю готовое: %s x%d (подтверди в окне АХ, если попросит)...", name, qty), 0.35, 0.95, 0.65)
+    else
+      SetWMsg("Не удалось купить: " .. tostring(err), 1.0, 0.45, 0.45)
+    end
+  end
+
+  function WC.Refresh()
+    if not wRoot then return end
+    for qv, b in pairs(wQtyBtns) do
+      if wQty == qv then b:SetBaseColor(0.36, 0.16, 0.46) else b:SetBaseColor(0.10, 0.14, 0.20) end
+    end
+    local byOut = FindLearnedByOut()
+    for idx, sl in ipairs(SLOTS) do
+      local row = wRows[idx]
+      if row then
+        local targetQty = sl.isFlask and math.min(wQty, 2) or wQty
+        local have = H.GetItemCountSafe(sl.outId)
+        local buyNeed = math.max(0, targetQty - have)
+        local rec = byOut[sl.outId]
+
+        -- Цена готового на АХ
+        local readyCost, readyAvg, _, readyLive = H.CalcBookCost(sl.outId, math.max(1, buyNeed > 0 and buyNeed or targetQty))
+        -- Цена крафта (если рецепт изучен)
+        local craftCost = nil
+        if rec then
+          local cSum = 0
+          local okC = true
+          for _, rg in ipairs(rec.reagents or {}) do
+            local mc = H.CalcBookCost(rg.id, math.max(1, math.floor(rg.qty or 1)) * targetQty)
+            if mc == nil then okC = false break end
+            cSum = cSum + mc
+          end
+          if okC then craftCost = cSum end
+        end
+
+        row.nameFs:SetText(string.format("|cffffffff%s|r |cff8aa0b8(%s)|r", sl.name, sl.slot))
+        row.bagFs:SetText(have >= targetQty and ("|cff38e59b" .. have .. "/" .. targetQty .. "|r") or ("|cffffd166" .. have .. "/" .. targetQty .. "|r"))
+
+        local readyTxt = readyCost and H.FormatMoneyCell(readyCost, readyLive) or "|cff667788нет скана|r"
+        if readyCost and craftCost and readyCost <= craftCost then
+          readyTxt = "|cff38e59b" .. NS.FormatMoneyPlain(readyCost) .. "|r"
+        end
+        row.readyFs:SetText(readyTxt)
+
+        if rec then
+          local cTxt = craftCost and H.FormatMoneyCell(craftCost, true) or "|cff8aa0b8скан?|r"
+          if readyCost and craftCost and craftCost < readyCost then
+            cTxt = "|cff38e59b" .. NS.FormatMoneyPlain(craftCost) .. "|r"
+          end
+          row.craftFs:SetText(cTxt)
+          row.planBtn:Show()
+          row.noRecFs:Hide()
+        else
+          row.craftFs:SetText("|cff667788—|r")
+          row.planBtn:Hide()
+          row.noRecFs:Show()
+        end
+
+        row.buyBtn:SetText(buyNeed > 0 and ("Купить " .. buyNeed) or ("Купить " .. targetQty))
+        row.buyBtn:SetScript("OnClick", function()
+          BuyReadyItem(sl.outId, buyNeed > 0 and buyNeed or targetQty, sl.name)
+        end)
+        row.planBtn:SetScript("OnClick", function()
+          if not (rec and NS.CraftChecklist) then return end
+          local vials, herbs = {}, {}
+          for _, rg in ipairs(rec.reagents or {}) do
+            local need = math.max(1, math.floor(rg.qty or 1)) * targetQty
+            if VENDOR_ITEMS[rg.id] ~= nil then
+              vials[rg.id] = (vials[rg.id] or 0) + need
+            else
+              herbs[rg.id] = { qty = need, name = H.GetItemNameSafe(rg.id, rg.name) }
+            end
+          end
+          NS.CraftChecklist.AddRecipe(rec.recipeID, sl.name, targetQty, vials, herbs)
+          SetWMsg("Добавлено в чек-лист: " .. sl.name .. " x" .. tostring(targetQty), 0.35, 0.95, 0.65)
+        end)
+        row._slot = sl
+        row._rec = rec
+      end
+    end
+  end
+
+  function WC.Build(parent, hostCallbacks)
+    wRoot = parent
+    wHost = hostCallbacks or {}
+
+    local topBar = CreateFrame("Frame", nil, parent)
+    topBar:SetPoint("TOPLEFT", 10, -8)
+    topBar:SetPoint("TOPRIGHT", -10, -8)
+    topBar:SetHeight(24)
+
+    local lbl = topBar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    lbl:SetPoint("LEFT", 0, 0)
+    lbl:SetText("|cffc084fcХимия для Чернокнижника (Warlock_Hud)|r   Партия:")
+
+    local qx = 278
+    for _, qv in ipairs({ 5, 10, 20 }) do
+      local qb = H.CreateBtn(topBar, 36, 20, "x" .. qv, 0.10, 0.14, 0.20)
+      qb:SetPoint("LEFT", topBar, "LEFT", qx, 0)
+      qx = qx + 40
+      local capQ = qv
+      qb:SetScript("OnClick", function()
+        wQty = capQ
+        WC.Refresh()
+      end)
+      wQtyBtns[capQ] = qb
+    end
+
+    local scanBtn = H.CreateBtn(topBar, 110, 22, "Скан цен АХ", 0.06, 0.48, 0.56)
+    scanBtn:SetPoint("RIGHT", topBar, "RIGHT", 0, 0)
+    wScanBtn = scanBtn
+    scanBtn:SetScript("OnClick", function()
+      if not (wHost and wHost.isAHOpen and wHost.isAHOpen()) then
+        SetWMsg("Открой аукцион у аукциониста для скана цен!", 1.0, 0.45, 0.45)
+        return
+      end
+      local byOut = FindLearnedByOut()
+      local seen, queue = {}, {}
+      local function AddQ(iid, nm)
+        if iid and not VENDOR_ITEMS[iid] and not seen[iid] then
+          seen[iid] = true
+          table.insert(queue, { id = iid, name = nm or ("#" .. tostring(iid)) })
+        end
+      end
+      for _, sl in ipairs(SLOTS) do
+        AddQ(sl.outId, sl.name)
+        local rec = byOut[sl.outId]
+        if rec then
+          for _, rg in ipairs(rec.reagents or {}) do AddQ(rg.id, rg.name) end
+        end
+      end
+      SetWMsg(string.format("Сканирую %d позиций (готовая химия + травы)...", #queue), 0.35, 0.88, 1.0)
+      NS.Scanner.StartScan(queue,
+        function(item, levels)
+          aState.livePrices[item.id] = levels
+          if wHost.saveScannedLevels then wHost.saveScannedLevels(item.id, item.name, levels) end
+          WC.Refresh()
+        end,
+        function(done, total)
+          SetWMsg(string.format("Скан химии лока: %d / %d...", done, total), 0.35, 0.88, 1.0)
+        end,
+        function()
+          SetWMsg("Готово! Зелёным подсвечено, что выгоднее: купить готовое или скрафтить.", 0.35, 0.95, 0.65)
+          WC.Refresh()
+        end
+      )
+    end)
+
+    local allPlanBtn = H.CreateBtn(topBar, 134, 22, "+ Все свои в план", 0.10, 0.40, 0.24)
+    allPlanBtn:SetPoint("RIGHT", scanBtn, "LEFT", -6, 0)
+    allPlanBtn:SetScript("OnClick", function()
+      if not NS.CraftChecklist then return end
+      local byOut = FindLearnedByOut()
+      local added = 0
+      for _, sl in ipairs(SLOTS) do
+        local rec = byOut[sl.outId]
+        if rec then
+          local tq = sl.isFlask and math.min(wQty, 2) or wQty
+          local vials, herbs = {}, {}
+          for _, rg in ipairs(rec.reagents or {}) do
+            local need = math.max(1, math.floor(rg.qty or 1)) * tq
+            if VENDOR_ITEMS[rg.id] ~= nil then
+              vials[rg.id] = (vials[rg.id] or 0) + need
+            else
+              herbs[rg.id] = { qty = need, name = H.GetItemNameSafe(rg.id, rg.name) }
+            end
+          end
+          NS.CraftChecklist.AddRecipe(rec.recipeID, sl.name, tq, vials, herbs)
+          added = added + 1
+        end
+      end
+      if added > 0 then
+        SetWMsg(string.format("Добавлено %d изученных рецептов лока в плавающий чек-лист!", added), 0.35, 0.95, 0.65)
+      else
+        SetWMsg("Сначала нажми «Считать рецепты» во вкладке Алхимия!", 1.0, 0.75, 0.30)
+      end
+    end)
+
+    wMsg = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    wMsg:SetPoint("TOPLEFT", 12, -38)
+    wMsg:SetPoint("TOPRIGHT", -12, -38)
+    wMsg:SetJustifyH("LEFT")
+    wMsg:SetText("Нажми «Скан цен АХ», чтобы сравнить покупку готовых банок и крафт. Наведи на строку — увидишь где взять рецепт.")
+
+    -- Заголовок таблицы
+    local hdr = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+    hdr:SetPoint("TOPLEFT", 10, -56)
+    hdr:SetPoint("TOPRIGHT", -10, -56)
+    hdr:SetHeight(20)
+    hdr:SetBackdrop(BACKDROP_MAIN)
+    hdr:SetBackdropColor(0.08, 0.12, 0.18, 1.0)
+    hdr:SetBackdropBorderColor(0.22, 0.30, 0.40, 1.0)
+
+    local function MakeHdr(txt, x, w, align)
+      local fs = hdr:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+      fs:SetPoint("LEFT", hdr, "LEFT", x, 0)
+      fs:SetWidth(w)
+      fs:SetJustifyH(align or "LEFT")
+      fs:SetText("|cffffd100" .. txt .. "|r")
+    end
+    MakeHdr("Химия (слот Warlock_Hud)", 8, 320, "LEFT")
+    MakeHdr("Сумка", 332, 62, "CENTER")
+    MakeHdr("Готовое (АХ)", 400, 108, "RIGHT")
+    MakeHdr("Крафт (реги)", 514, 108, "RIGHT")
+    MakeHdr("Действия", 630, 190, "CENTER")
+
+    -- Строки
+    local y = -80
+    for idx, sl in ipairs(SLOTS) do
+      local row = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+      row:SetPoint("TOPLEFT", 10, y)
+      row:SetPoint("TOPRIGHT", -10, y)
+      row:SetHeight(26)
+      row:SetBackdrop(BACKDROP_MAIN)
+      row:SetBackdropColor(idx % 2 == 0 and 0.06 or 0.04, idx % 2 == 0 and 0.09 or 0.07, idx % 2 == 0 and 0.14 or 0.11, 0.95)
+      row:SetBackdropBorderColor(0.14, 0.20, 0.28, 0.8)
+
+      row.nameFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      row.nameFs:SetPoint("LEFT", 8, 0)
+      row.nameFs:SetWidth(320)
+      row.nameFs:SetJustifyH("LEFT")
+
+      row.bagFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      row.bagFs:SetPoint("LEFT", 332, 0)
+      row.bagFs:SetWidth(62)
+      row.bagFs:SetJustifyH("CENTER")
+
+      row.readyFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      row.readyFs:SetPoint("LEFT", 400, 0)
+      row.readyFs:SetWidth(108)
+      row.readyFs:SetJustifyH("RIGHT")
+
+      row.craftFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      row.craftFs:SetPoint("LEFT", 514, 0)
+      row.craftFs:SetWidth(108)
+      row.craftFs:SetJustifyH("RIGHT")
+
+      row.buyBtn = H.CreateBtn(row, 84, 20, "Купить 10", 0.10, 0.34, 0.48)
+      row.buyBtn:SetPoint("LEFT", 632, 0)
+
+      row.planBtn = H.CreateBtn(row, 74, 20, "+ В план", 0.10, 0.40, 0.24)
+      row.planBtn:SetPoint("LEFT", row.buyBtn, "RIGHT", 6, 0)
+
+      row.noRecFs = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+      row.noRecFs:SetPoint("LEFT", row.buyBtn, "RIGHT", 8, 0)
+      row.noRecFs:SetText("|cff778899Нет рец.|r")
+      row.noRecFs:Hide()
+
+      row:EnableMouse(true)
+      row:SetScript("OnEnter", function(self)
+        self:SetBackdropBorderColor(0.75, 0.45, 1.0, 1.0)
+        if self._slot then
+          GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+          GameTooltip:SetText(self._slot.name, 0.80, 0.55, 1.0)
+          GameTooltip:AddLine("Слот: " .. self._slot.slot, 0.85, 0.90, 0.95)
+          if self._rec then
+            GameTooltip:AddLine("Рецепт: ИЗУЧЕН (можно скрафтить сам!)", 0.30, 0.95, 0.60)
+          else
+            GameTooltip:AddLine("Рецепт НЕ изучен.", 1.0, 0.45, 0.45)
+            GameTooltip:AddLine("Где взять: " .. self._slot.source, 1.0, 0.82, 0.30, true)
+          end
+          GameTooltip:Show()
+        end
+      end)
+      row:SetScript("OnLeave", function(self)
+        self:SetBackdropBorderColor(0.14, 0.20, 0.28, 0.8)
+        GameTooltip:Hide()
+      end)
+
+      wRows[idx] = row
+      y = y - 28
+    end
   end
 end

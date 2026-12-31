@@ -5119,8 +5119,8 @@ function H.QuickInspectItem(itemID, itemName)
     or ("Предмет #" .. tostring(itemID))
   local targetItem = catItem or { id = itemID, name = nm, cat = "search", spd = 0, rate = 0, ref = 0 }
 
-  -- Если открыта вкладка без правой товарной панели (Профессии/Ящики/Алхимия/Тренды/Итоги/Мои лоты) — мягко переключаемся на Скупку
-  if state.viewMode == "profs" or state.viewMode == "crates" or state.viewMode == "alchemy" or state.viewMode == "trends" or state.viewMode == "stats" or state.viewMode == "active" then
+  -- Если открыта вкладка без правой товарной панели (Профессии/Ящики/Алхимия/Для лока/Тренды/Итоги/Мои лоты) — мягко переключаемся на Скупку
+  if state.viewMode == "profs" or state.viewMode == "crates" or state.viewMode == "alchemy" or state.viewMode == "lockchem" or state.viewMode == "trends" or state.viewMode == "stats" or state.viewMode == "active" then
     if SwitchPage then SwitchPage("gaps") end
   end
 
@@ -6793,6 +6793,28 @@ local function BuildMainUI()
     })
   end
 
+  -- === Страница «Для лока» (химия Warlock_Hud: купить готовое или скрафтить) ===
+  local lockchemPanel = CreateFrame("Frame", nil, mainFrame, "BackdropTemplate")
+  refs.lockchemPanel = lockchemPanel
+  lockchemPanel:SetPoint("TOPLEFT", mainFrame, "TOPLEFT", 10, -44)
+  lockchemPanel:SetPoint("BOTTOMRIGHT", mainFrame, "BOTTOMRIGHT", -10, 10)
+  lockchemPanel:SetBackdrop(BACKDROP_MAIN)
+  lockchemPanel:SetBackdropColor(0.04, 0.05, 0.09, 0.96)
+  lockchemPanel:SetBackdropBorderColor(0.38, 0.18, 0.48, 1.0)
+  lockchemPanel:Hide()
+
+  if NS.WarlockChem and NS.WarlockChem.Build then
+    NS.WarlockChem.Build(lockchemPanel, {
+      isAHOpen = function() return state.isAHOpen end,
+      saveScannedLevels = function(iid, name, levels)
+        H.EnsureCatalogMaps()
+        local catItem = (idToItemCache and idToItemCache[iid]) or { id = iid, name = name or ("Item #" .. tostring(iid)), cat = "consumables" }
+        state.scannedData[iid] = { item = catItem, levels = levels }
+        H.RecordPriceHistory(iid, levels)
+      end,
+    })
+  end
+
   -- === Страница «Ящики» (справочник всех 30 Перехваченных ящиков + расчёт заполнения + 2-шаговая покупка) ===
   local cratesPanel = CreateFrame("Frame", nil, mainFrame, "BackdropTemplate")
   refs.cratesPanel = cratesPanel
@@ -7332,7 +7354,8 @@ local function BuildMainUI()
     { key = "trends",  label = "Тренды",    r = 0.06, g = 0.34, b = 0.50, subtitle = "Тренды и лучшие часы",     side = true, refGroup = true },
     { key = "crates",  label = "Ящики",     r = 0.08, g = 0.42, b = 0.36, subtitle = "Справочник ящиков",        side = true, refGroup = true },
     { key = "alchemy", label = "Алхимия",   r = 0.08, g = 0.46, b = 0.28, subtitle = "Алхимия",                  side = true, refGroup = true },
-    { key = "profs",   label = "Профессии", r = 0.46, g = 0.32, b = 0.10, subtitle = "Профессии (1–300)",        side = true, refGroup = true },
+    { key = "profs",    label = "Профессии", r = 0.46, g = 0.32, b = 0.10, subtitle = "Профессии (1–300)",        side = true, refGroup = true },
+    { key = "lockchem", label = "Для лока",  r = 0.38, g = 0.16, b = 0.48, subtitle = "Химия для Чернокнижника",  side = true, refGroup = true },
   }
 
   local function UpdateSideTabsVisual()
@@ -7408,9 +7431,13 @@ local function BuildMainUI()
     local isAlchemy = (mode == "alchemy")
     local isTrends = (mode == "trends")
     local isDE = (mode == "de")
-    local isFullPanel = (isProfs or isCrates or isAlchemy or isTrends or isDE)
+    local isLockChem = (mode == "lockchem")
+    local isFullPanel = (isProfs or isCrates or isAlchemy or isLockChem or isTrends or isDE)
     if refs.profsPanel then
       if isProfs then refs.profsPanel:Show() else refs.profsPanel:Hide() end
+    end
+    if refs.lockchemPanel then
+      if isLockChem then refs.lockchemPanel:Show() else refs.lockchemPanel:Hide() end
     end
     if refs.cratesPanel then
       if isCrates then refs.cratesPanel:Show() else refs.cratesPanel:Hide() end
@@ -7481,6 +7508,10 @@ local function BuildMainUI()
     elseif mode == "profs" then
       if NS.Professions and NS.Professions.Refresh then
         NS.Professions.Refresh()
+      end
+    elseif mode == "lockchem" then
+      if NS.WarlockChem and NS.WarlockChem.Refresh then
+        NS.WarlockChem.Refresh()
       end
     elseif mode == "crates" then
       if NS.Crates and NS.Crates.Refresh then
