@@ -3812,6 +3812,9 @@ do
   NS.WarlockChem = WC
 
   local SLOTS = {
+    { outId = 18254,  name = "Рунный клубень-сюрприз",        slot = "Еда (+10 Инт)",  source = "Кулинария / АХ (покупать готовое)" },
+    { outId = 13931,  name = "Рыбный суп Ночницы",            slot = "Еда (+8 MP5)",   source = "Кулинария / АХ (покупать готовое)" },
+    { outId = 20749,  name = "Блестящее масло волшебника",    slot = "Масло (+36 СПД)",source = "Наложение чар / АХ (5 зарядов)", isFlask = true },
     { outId = 9264,   name = "Эликсир силы тьмы",             slot = "Урон Тьмой",     source = "АХ / торговцы" },
     { outId = 13454,  name = "Сильный чародейский эликсир",   slot = "Урон магией",    source = "АХ (рецепт #13493)" },
     { outId = 9155,   name = "Чародейский эликсир",           slot = "Урон магией",    source = "Учитель алхимии" },
@@ -3990,8 +3993,8 @@ do
           for _, rg in ipairs(rec.reagents or {}) do AddQ(rg.id, rg.name) end
         end
       end
-      SetWMsg(string.format("Сканирую %d позиций (готовая химия + травы)...", #queue), 0.35, 0.88, 1.0)
-      NS.Scanner.StartScan(queue,
+      SetWMsg(string.format("Сканирую %d позиций (еда, масло, химия + травы)...", #queue), 0.35, 0.88, 1.0)
+      NS.Scanner.StartBatch(queue,
         function(item, levels)
           aState.livePrices[item.id] = levels
           if wHost.saveScannedLevels then wHost.saveScannedLevels(item.id, item.name, levels) end
@@ -4066,12 +4069,12 @@ do
     MakeHdr("Действия", 630, 190, "CENTER")
 
     -- Строки
-    local y = -80
+    local y = -78
     for idx, sl in ipairs(SLOTS) do
       local row = CreateFrame("Frame", nil, parent, "BackdropTemplate")
       row:SetPoint("TOPLEFT", 10, y)
       row:SetPoint("TOPRIGHT", -10, y)
-      row:SetHeight(26)
+      row:SetHeight(23)
       row:SetBackdrop(BACKDROP_MAIN)
       row:SetBackdropColor(idx % 2 == 0 and 0.06 or 0.04, idx % 2 == 0 and 0.09 or 0.07, idx % 2 == 0 and 0.14 or 0.11, 0.95)
       row:SetBackdropBorderColor(0.14, 0.20, 0.28, 0.8)
@@ -4129,7 +4132,7 @@ do
       end)
 
       wRows[idx] = row
-      y = y - 28
+      y = y - 24
     end
   end
 end
