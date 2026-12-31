@@ -3835,6 +3835,7 @@ do
   local wMsg = nil
   local wRows = {}
   local wScanBtn = nil
+  local wPending = nil -- { itemID, qty, name, ready, total }
 
   local function SetWMsg(txt, r, g, b)
     if wMsg then
@@ -3842,6 +3843,31 @@ do
       wMsg:SetTextColor(r or 0.75, g or 0.85, b or 0.95)
     end
   end
+
+  local wEvFrame = CreateFrame("Frame")
+  wEvFrame:RegisterEvent("COMMODITY_PRICE_UPDATED")
+  wEvFrame:RegisterEvent("COMMODITY_PURCHASE_SUCCEEDED")
+  wEvFrame:RegisterEvent("COMMODITY_PURCHASE_FAILED")
+  wEvFrame:RegisterEvent("COMMODITY_PRICE_UNAVAILABLE")
+  wEvFrame:SetScript("OnEvent", function(_, ev, arg1, arg2)
+    if not wPending then return end
+    if ev == "COMMODITY_PRICE_UPDATED" then
+      wPending.ready = true
+      wPending.total = arg2 or arg1 or 0
+      SetWMsg(string.format("Цена получена: %s x%d за %s — нажми зелёную «Подтв.!» для покупки!", wPending.name, wPending.qty, NS.FormatMoneyPlain(wPending.total)), 0.25, 1.0, 0.55)
+      WC.Refresh()
+    elseif ev == "COMMODITY_PURCHASE_SUCCEEDED" then
+      local nm, q = wPending.name, wPending.qty
+      wPending = nil
+      SetWMsg(string.format("Куплено: %s x%d! Забери на почте.", nm, q), 0.30, 0.95, 0.60)
+      WC.Refresh()
+    elseif ev == "COMMODITY_PURCHASE_FAILED" or ev == "COMMODITY_PRICE_UNAVAILABLE" then
+      local nm = wPending.name
+      wPending = nil
+      SetWMsg("Не удалось купить " .. tostring(nm) .. " (лот забрали или не хватает на АХ — попробуй ещё раз).", 1.0, 0.45, 0.45)
+      WC.Refresh()
+    end
+  end)
 
   local function FindLearnedByOut()
     local byOut = {}
@@ -3860,11 +3886,31 @@ do
       SetWMsg("Покупка недоступна в этом клиенте.", 1.0, 0.45, 0.45)
       return
     end
+    -- Шаг 2: подтверждение уже запрошенной покупки
+    if wPending and wPending.itemID == itemID and wPending.ready then
+      local okC, errC = pcall(C_AuctionHouse.ConfirmCommoditiesPurchase, wPending.itemID, wPending.qty)
+      if okC then
+        SetWMsg(string.format("Подтверждаю покупку: %s x%d...", wPending.name, wPending.qty), 1.0, 0.85, 0.30)
+      else
+        wPending = nil
+        SetWMsg("Ошибка подтверждения: " .. tostring(errC), 1.0, 0.45, 0.45)
+        WC.Refresh()
+      end
+      return
+    end
+    -- Шаг 1: запрос цены у сервера
+    if wPending and C_AuctionHouse.CancelCommoditiesPurchase then
+      pcall(C_AuctionHouse.CancelCommoditiesPurchase)
+    end
+    wPending = { itemID = itemID, qty = qty, name = name, ready = false, total = 0 }
     local ok, err = pcall(C_AuctionHouse.StartCommoditiesPurchase, itemID, qty)
     if ok then
-      SetWMsg(string.format("Покупаю готовое: %s x%d (подтверди в окне АХ, если попросит)...", name, qty), 0.35, 0.95, 0.65)
+      SetWMsg(string.format("Запрашиваю цену: %s x%d...", name, qty), 0.35, 0.88, 1.0)
+      WC.Refresh()
     else
-      SetWMsg("Не удалось купить: " .. tostring(err), 1.0, 0.45, 0.45)
+      wPending = nil
+      SetWMsg("Не удалось начать покупку: " .. tostring(err), 1.0, 0.45, 0.45)
+      WC.Refresh()
     end
   end
 
@@ -3920,7 +3966,16 @@ do
           row.noRecFs:Show()
         end
 
-        row.buyBtn:SetText(buyNeed > 0 and ("Купить " .. buyNeed) or ("Купить " .. targetQty))
+        if wPending and wPending.itemID == sl.outId and wPending.ready then
+          row.buyBtn:SetText("Подтв.!")
+          row.buyBtn:SetBaseColor(0.08, 0.56, 0.24)
+        elseif wPending and wPending.itemID == sl.outId then
+          row.buyBtn:SetText("Жду...")
+          row.buyBtn:SetBaseColor(0.45, 0.32, 0.08)
+        else
+          row.buyBtn:SetText(buyNeed > 0 and ("Купить " .. buyNeed) or ("Купить " .. targetQty))
+          row.buyBtn:SetBaseColor(0.10, 0.34, 0.48)
+        end
         row.buyBtn:SetScript("OnClick", function()
           BuyReadyItem(sl.outId, buyNeed > 0 and buyNeed or targetQty, sl.name)
         end)
