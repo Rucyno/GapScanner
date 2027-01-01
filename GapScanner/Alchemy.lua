@@ -3960,6 +3960,59 @@ do
           row.craftFs:SetText(cTxt)
           row.planBtn:Show()
           row.noRecFs:Hide()
+
+          -- Ищем следующий недостающий не-вендорский реагент для покупки с АХ
+          local nextRg = nil
+          local missingCnt = 0
+          for _, rg in ipairs(rec.reagents or {}) do
+            if VENDOR_ITEMS[rg.id] == nil then
+              local needTotal = math.max(1, math.floor(rg.qty or 1)) * targetQty
+              local haveRg = H.GetItemCountSafe(rg.id)
+              local needBuy = math.max(0, needTotal - haveRg)
+              if needBuy > 0 then
+                missingCnt = missingCnt + 1
+                if not nextRg then
+                  nextRg = { id = rg.id, qty = needBuy, name = H.GetItemNameSafe(rg.id, rg.name) }
+                end
+              end
+            end
+          end
+
+          if nextRg then
+            if wPending and wPending.itemID == nextRg.id and wPending.ready then
+              row.planBtn:SetText("Подтв.!")
+              row.planBtn:SetBaseColor(0.08, 0.56, 0.24)
+            elseif wPending and wPending.itemID == nextRg.id then
+              row.planBtn:SetText("Жду...")
+              row.planBtn:SetBaseColor(0.45, 0.32, 0.08)
+            else
+              row.planBtn:SetText("Реги (" .. nextRg.qty .. ")")
+              row.planBtn:SetBaseColor(0.14, 0.38, 0.22)
+            end
+          else
+            row.planBtn:SetText("В план ✓")
+            row.planBtn:SetBaseColor(0.10, 0.44, 0.30)
+          end
+
+          row.planBtn:SetScript("OnClick", function()
+            if NS.CraftChecklist then
+              local vials, herbs = {}, {}
+              for _, rg in ipairs(rec.reagents or {}) do
+                local need = math.max(1, math.floor(rg.qty or 1)) * targetQty
+                if VENDOR_ITEMS[rg.id] ~= nil then
+                  vials[rg.id] = (vials[rg.id] or 0) + need
+                else
+                  herbs[rg.id] = { qty = need, name = H.GetItemNameSafe(rg.id, rg.name) }
+                end
+              end
+              NS.CraftChecklist.AddRecipe(rec.recipeID, sl.name, targetQty, vials, herbs)
+            end
+            if nextRg then
+              BuyReadyItem(nextRg.id, nextRg.qty, nextRg.name)
+            else
+              SetWMsg("Все реги уже есть! Добавлено в чек-лист: " .. sl.name .. " x" .. tostring(targetQty), 0.35, 0.95, 0.65)
+            end
+          end)
         else
           row.craftFs:SetText("|cff667788—|r")
           row.planBtn:Hide()
@@ -3978,20 +4031,6 @@ do
         end
         row.buyBtn:SetScript("OnClick", function()
           BuyReadyItem(sl.outId, buyNeed > 0 and buyNeed or targetQty, sl.name)
-        end)
-        row.planBtn:SetScript("OnClick", function()
-          if not (rec and NS.CraftChecklist) then return end
-          local vials, herbs = {}, {}
-          for _, rg in ipairs(rec.reagents or {}) do
-            local need = math.max(1, math.floor(rg.qty or 1)) * targetQty
-            if VENDOR_ITEMS[rg.id] ~= nil then
-              vials[rg.id] = (vials[rg.id] or 0) + need
-            else
-              herbs[rg.id] = { qty = need, name = H.GetItemNameSafe(rg.id, rg.name) }
-            end
-          end
-          NS.CraftChecklist.AddRecipe(rec.recipeID, sl.name, targetQty, vials, herbs)
-          SetWMsg("Добавлено в чек-лист: " .. sl.name .. " x" .. tostring(targetQty), 0.35, 0.95, 0.65)
         end)
         row._slot = sl
         row._rec = rec
@@ -4157,7 +4196,7 @@ do
       row.buyBtn = H.CreateBtn(row, 84, 20, "Купить 10", 0.10, 0.34, 0.48)
       row.buyBtn:SetPoint("LEFT", 632, 0)
 
-      row.planBtn = H.CreateBtn(row, 74, 20, "+ В план", 0.10, 0.40, 0.24)
+      row.planBtn = H.CreateBtn(row, 84, 20, "Реги", 0.14, 0.38, 0.22)
       row.planBtn:SetPoint("LEFT", row.buyBtn, "RIGHT", 6, 0)
 
       row.noRecFs = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
